@@ -7,6 +7,7 @@ import {
   regenerateGeometry,
   primitives,
   materialData,
+  pbrFactors,
   applyMaterial,
   applyTexture,
   hasTexture,
@@ -350,6 +351,22 @@ export function AssetProperties({
               </label>
               {factor("normalScale", tr("Normal strength", "法线强度"), 4)}
               {factor("occlusion", tr("Occlusion strength", "遮蔽强度"))}
+              <details className="material-texture-group">
+                <summary>{tr("Advanced PBR", "高级 PBR")}</summary>
+                {pbrFactors.map(({ key, fallback, label, zh }) => (
+                  <label className="asset-property-field" key={key}>
+                    {tr(label, zh)}
+                    <input type="number" min={0} max={1} step={0.01}
+                      value={material.pbr?.[key] ?? fallback}
+                      onChange={(e) => {
+                        const value = e.currentTarget.valueAsNumber;
+                        if (Number.isFinite(value))
+                          updateMaterial("pbr", { ...material.pbr, [key]: Math.max(0, Math.min(1, value)) });
+                      }}
+                    />
+                  </label>
+                ))}
+              </details>
               <details className="material-texture-group" open>
                 <summary>{tr("Textures", "贴图")}</summary>
                 {textureSlots.filter((slot) => !("extension" in slot) || materialUsesExtension(doc, slot.extension)).map((slot) => {

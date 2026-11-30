@@ -381,6 +381,18 @@ namespace editor::assets
             throw std::runtime_error("Model has no material");
         return ids;
     }
+    struct PbrFactor
+    {
+        const char *extension, *key, *label, *zh;
+        float fallback;
+    };
+    inline constexpr PbrFactor pbrFactors[]{
+      {"KHR_materials_clearcoat", "clearcoatFactor", "Clearcoat", "清漆强度", 0.f},
+      {"KHR_materials_clearcoat", "clearcoatRoughnessFactor", "Clearcoat roughness", "清漆粗糙度", 0.f},
+      {"KHR_materials_specular", "specularFactor", "Specular intensity", "镜面反射强度", 1.f},
+      {"KHR_materials_anisotropy", "anisotropyStrength", "Anisotropy", "各向异性强度", 0.f},
+      {"KHR_materials_iridescence", "iridescenceFactor", "Iridescence", "虹彩强度", 0.f},
+    };
     inline Json materialData(const GLB& doc)
     {
         const auto& m     = doc.json.at("materials").at(*materialIds(doc).begin());
@@ -388,7 +400,13 @@ namespace editor::assets
         auto        color = p.value("baseColorFactor", std::vector<double>{1, 1, 1, 1});
         if (color.size() != 4)
             throw std::runtime_error("Invalid color");
+        Json factors = Json::object();
+        const auto extensions = m.value("extensions", Json::object());
+        for (const auto& factor : pbrFactors)
+            if (extensions.contains(factor.extension) && extensions[factor.extension].contains(factor.key))
+                factors[factor.key] = extensions[factor.extension][factor.key];
         return {
+          {"pbr", factors},
           {"name", m.value("name", std::string("Material"))},
           {"color", {color[0], color[1], color[2]}},
           {"opacity", color[3]},
@@ -428,6 +446,22 @@ namespace editor::assets
         for (int id : materialIds(doc))
         {
             auto& m              = doc.json["materials"][id];
+            const auto factors = v.value("pbr", Json::object());
+            for (const auto& factor : pbrFactors)
+            {
+                if (!factors.contains(factor.key)) continue;
+                const auto value = factors[factor.key].get<double>();
+                if (!std::isfinite(value) || value < 0 || value > 1)
+                    throw std::runtime_error("Invalid PBR factor");
+                if (value == factor.fallback &&
+                    (!m.contains("extensions") || !m["extensions"].contains(factor.extension)))
+                    continue;
+                m["extensions"][factor.extension][factor.key] = value;
+                if (!doc.json.contains("extensionsUsed")) doc.json["extensionsUsed"] = Json::array();
+                auto& used = doc.json["extensionsUsed"];
+                if (std::find(used.begin(), used.end(), factor.extension) == used.end())
+                    used.push_back(factor.extension);
+            }
             m["name"]            = v["name"];
             auto& p              = m["pbrMetallicRoughness"];
             p["baseColorFactor"] = {v["color"][0], v["color"][1], v["color"][2], v["opacity"]};

@@ -412,7 +412,16 @@ export function makePrimitive(geometry: Geometry): Uint8Array {
   };
   return writeGLB({ json, bin, extra: [] });
 }
+export const pbrFactors = [
+  { extension: "KHR_materials_clearcoat", key: "clearcoatFactor", fallback: 0, label: "Clearcoat", zh: "清漆强度" },
+  { extension: "KHR_materials_clearcoat", key: "clearcoatRoughnessFactor", fallback: 0, label: "Clearcoat roughness", zh: "清漆粗糙度" },
+  { extension: "KHR_materials_specular", key: "specularFactor", fallback: 1, label: "Specular intensity", zh: "镜面反射强度" },
+  { extension: "KHR_materials_anisotropy", key: "anisotropyStrength", fallback: 0, label: "Anisotropy", zh: "各向异性强度" },
+  { extension: "KHR_materials_iridescence", key: "iridescenceFactor", fallback: 0, label: "Iridescence", zh: "虹彩强度" },
+] as const;
+type PbrFactor = (typeof pbrFactors)[number]["key"];
 export type Material = {
+  pbr?: Partial<Record<PbrFactor, number>>;
   name: string;
   color: number[];
   opacity: number;
@@ -461,6 +470,10 @@ export function materialData(doc: GLB): Material {
   const m = materials(doc)[0],
     p = m.pbrMetallicRoughness ?? {};
   return {
+    pbr: Object.fromEntries(pbrFactors.flatMap(({ extension, key }) =>
+      m.extensions?.[extension]?.[key] === undefined ? [] :
+        [[key, m.extensions[extension][key]]],
+    )),
     name: m.name ?? "Material",
     color: (p.baseColorFactor ?? [1, 1, 1, 1]).slice(0, 3),
     opacity: p.baseColorFactor?.[3] ?? 1,
@@ -497,6 +510,16 @@ export function applyMaterial(doc: GLB, value: Material): GLB {
     throw Error("无效材质参数");
   const next = structuredClone(doc);
   for (const m of materials(next)) {
+    for (const { extension, key, fallback } of pbrFactors) {
+      const factor = value.pbr?.[key];
+      if (factor === undefined) continue;
+      if (!Number.isFinite(factor) || factor < 0 || factor > 1) throw Error("Invalid PBR factor");
+      if (factor === fallback && !m.extensions?.[extension]) continue;
+      (m.extensions ??= {})[extension] ??= {};
+      m.extensions[extension][key] = factor;
+      const used = next.json.extensionsUsed ??= [];
+      if (!used.includes(extension)) used.push(extension);
+    }
     m.name = value.name;
     m.pbrMetallicRoughness ??= {};
     m.pbrMetallicRoughness.baseColorFactor = [...value.color, value.opacity];

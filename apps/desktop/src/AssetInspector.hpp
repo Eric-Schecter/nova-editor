@@ -171,6 +171,20 @@ namespace editor
                           ImGuiSliderFlags_AlwaysClamp))
                         material[entry.first] = value;
                 }
+                if (ImGui::CollapsingHeader(editor::language::text("Advanced PBR", "高级 PBR")))
+                {
+                    const auto factors = material.value("pbr", Json::object());
+                    for (const auto& factor : assets::pbrFactors)
+                    {
+                        ImGui::PushID(factor.key);
+                        ImGui::TextDisabled("%s", editor::language::text(factor.label, factor.zh));
+                        ImGui::SetNextItemWidth(-1);
+                        float value = factors.value(factor.key, factor.fallback);
+                        if (ImGui::SliderFloat("##value", &value, 0.f, 1.f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+                            material["pbr"][factor.key] = value;
+                        ImGui::PopID();
+                    }
+                }
                 ImGui::Separator();
                 for (size_t i = 0; i < assets::textureSlotCount; i++)
                 {
