@@ -1,3 +1,4 @@
+import { fetchLinkedGLB } from "./linked-model";
 import { tr, useLanguage, setLanguage } from "./language";
 import { previewWorldMatrices } from "../../../packages/editor-core/src/scene-preview";
 import {
@@ -337,6 +338,7 @@ function App() {
     [preview, setPreview] = useState(tr("Empty scene", "空场景")),
     [renderingBusy, setBusy] = useState(false),
     [sceneLoading, setSceneLoading] = useState(false),
+    [linkedModelLoading, setLinkedModelLoading] = useState(false),
     [projectBusy, setProjectBusy] = useState(false),
     [resourceDrag, setResourceDrag] = useState<ResourceDrag | null>(null),
     [gridSnap, setGridSnap] = useState(true),
@@ -1319,6 +1321,30 @@ function App() {
       setStatus(String(e));
     }
   }
+  useEffect(() => {
+    const value = new URLSearchParams(window.location.search).get("glb");
+    if (!value) return;
+    documentIO.current = true;
+    setProjectBusy(true);
+    setLinkedModelLoading(true);
+    void (async () => {
+      try {
+        const file = await fetchLinkedGLB(value, document.baseURI);
+        documentIO.current = false;
+        if (alive.current) await importGLB(file);
+      } catch (error) {
+        if (alive.current)
+          setStatus(`${tr("Could not load linked GLB", "无法加载链接中的 GLB")}: ${error}`);
+      } finally {
+        documentIO.current = false;
+        if (alive.current) {
+          setProjectBusy(false);
+          setLinkedModelLoading(false);
+        }
+      }
+    })();
+  }, []);
+
   async function openProject(file?: File) {
     if (!file || documentIO.current || history.isPreviewing) return;
     documentIO.current = true;
@@ -2540,7 +2566,7 @@ function App() {
               refresh();
             }}
           />
-          {sceneLoading && (
+          {(sceneLoading || linkedModelLoading) && (
             <div className="viewport-loading" role="status">
               <span>{tr("Loading scene…", "正在加载场景…")}</span>
             </div>
