@@ -4,34 +4,36 @@ export async function fetchLinkedGLB(value: string, base: string, progress?: (pe
   const url = new URL(value, base);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && url.origin === new URL(base).origin))
     throw Error("Use an HTTPS URL or a same-origin GLB path.");
-  // Only the exact bundled example has immutable parts. Signed URLs and
-  // arbitrary user links must always fetch the URL as supplied.
-  if (typeof __HELMET_PARTS__ !== "undefined" && __HELMET_PARTS__.length &&
-      url.href === new URL("examples/DamagedHelmet.glb", base).href) {
+  // Mirror only our public demo, never user URLs, signed queries or other deployments.
+  if (url.href === "https://eric-schecter.github.io/nova-editor/examples/DamagedHelmet.glb" &&
+      url.origin === new URL(base).origin) {
     const controller = new AbortController();
-    let finished = 0;
+    const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      const parts = await Promise.all(__HELMET_PARTS__.map(async path => {
-        const response = await fetch(new URL(path, base), {
-          credentials: "omit", signal: controller.signal,
-        });
-        if (!response.ok) throw Error("Missing sample part");
-        const bytes = await response.arrayBuffer();
-        const digest = await crypto.subtle.digest("SHA-256", bytes);
-        const hash = Array.from(new Uint8Array(digest, 0, 8),
+      const mirror = await fetch(
+        "https://raw.githubusercontent.com/Eric-Schecter/nova-editor/eaaf7a508134ef80eaea69bbc134b773b9e14fee/examples/DamagedHelmet.glb",
+        { credentials: "omit", referrerPolicy: "no-referrer", signal: controller.signal },
+      );
+      if (mirror.ok) {
+        const file = await readModel(mirror, url, progress);
+        const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+        const hash = Array.from(new Uint8Array(digest),
           b => b.toString(16).padStart(2, "0")).join("");
-        if (!path.endsWith(hash + ".bin")) throw Error("Invalid sample part");
-        progress?.(Math.floor(++finished * 100 / __HELMET_PARTS__.length));
-        return bytes;
-      }));
-      return new File(parts, "DamagedHelmet.glb", { type: "model/gltf-binary" });
+        if (hash === "a1e3b04de97b11de564ce6e53b95f02954a297f0008183ac63a4f5974f6b32d8")
+          return file;
+      }
     } catch {
-      // A stale page may outlive its hashed assets during a deployment.
-      controller.abort();
-      progress?.(0);
+      // Raw may be blocked or slow. The original Pages URL remains usable.
+    } finally {
+      clearTimeout(timer);
     }
+    progress?.(0);
   }
   const response = await fetch(url, { credentials: "omit" });
+  return readModel(response, url, progress);
+}
+
+async function readModel(response: Response, url: URL, progress?: (percent: number) => void) {
   if (!response.ok || !response.body) throw Error(`Download failed (HTTP ${response.status}).`);
   if (Number(response.headers.get("content-length")) > maxBytes) {
     await response.body.cancel();
