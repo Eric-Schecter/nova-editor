@@ -357,6 +357,7 @@ function App() {
     [linkedModelLoading, setLinkedModelLoading] = useState(false),
     [projectBusy, setProjectBusy] = useState(false),
     [resourceDrag, setResourceDrag] = useState<ResourceDrag | null>(null),
+    [autoGround, setAutoGround] = useState(true),
     [gridSnap, setGridSnap] = useState(true),
     [moveSnap, setMoveSnap] = useState(false),
     [lightAimId, setLightAimId] = useState<string | null>(null),
@@ -445,6 +446,7 @@ function App() {
     assets = useRef<Record<string, Uint8Array>>({}),
     saved = useRef(JSON.stringify(history.scene)),
     generation = useRef(0),
+    syncingScene = useRef(false),
     alive = useRef(true),
     renderQueue = useRef<Promise<void>>(Promise.resolve()),
     assetURLs = useRef(new Map<string, { bytes: Uint8Array; url: string }>()),
@@ -466,6 +468,7 @@ function App() {
   };
   const select = (id: string | null) => selectMany(id ? [id] : []);
   const consumeAssetClick = useRef(false);
+  const pendingGround = useRef<string | null>(null);
   const pendingFocus = useRef<string | null>(null),
     cameraLatest = useRef(camera);
   const cameraFocus = useRef<{from: Camera; to: Camera; started: number} | null>(null);
@@ -596,7 +599,9 @@ function App() {
     };
     const tick = async (now: number) => {
       frame = 0;
-      if (stopped || document.hidden || profiling.current) return;
+      // A previously scheduled frame must not queue behind setScene while
+      // the import itself is already preparing the first visible frame.
+      if (stopped || document.hidden || profiling.current || syncingScene.current) return;
       // Transform previews submit their own frame. Resume accumulation on release.
       if (history.isPreviewing && renderer.current?.getRenderMode() === "ray-tracing") return;
       drawing = true;
@@ -1093,15 +1098,18 @@ function App() {
     if (syncKey === null) return;
     if (runtime.current) stopScenePreview();
     submitPreview.current = null;
+    syncingScene.current = true;
     const snapshot = history.scene,
       bytes = { ...assets.current },
       token = ++generation.current;
+    const current = () => alive.current && token === generation.current;
     renderQueue.current = renderQueue.current
       .catch(() => {})
       .then(async () => {
-        if (!alive.current || token !== generation.current) return;
+        if (!current()) return;
+        let grounding = false;
         setBusy(true);
-        setSceneLoading(!renderer.current);
+        if (!renderer.current) setSceneLoading(true);
         try {
           if (!renderer.current) {
             const sdk = await loadSDK();
@@ -1147,6 +1155,9 @@ function App() {
             next.setCamera(camera);
             renderer.current = next;
           }
+          // A linked model can finish loading while we acquire the GPU. Reuse the
+          // device, but skip building the now obsolete helper-only scene.
+          if (!current()) return;
           const definitions = Object.entries(snapshot.assets).map(([id, a]) => {
             const data = bytes[a.path];
             if (!data) throw Error(`${tr("Missing asset", "缺少资产")} ${a.path}`);
@@ -1155,7 +1166,10 @@ function App() {
               if (cached) URL.revokeObjectURL(cached.url);
               cached = {
                 bytes: data,
-                url: URL.createObjectURL(new Blob([new Uint8Array(data)])),
+                url: URL.createObjectURL(new Blob([
+                  data.buffer instanceof ArrayBuffer && data.byteLength === data.buffer.byteLength
+                    ? data.buffer : new Uint8Array(data),
+                ])),
               };
               assetURLs.current.set(a.path, cached);
               urls.current.push(cached.url);
@@ -1205,7 +1219,7 @@ function App() {
             }
           // Helpers only enter the renderer; history/export retain the user document.
           helperData.current ??= fetch(
-            new URL("viewport/manifest.json", document.baseURI),
+            new URL("viewport/manifest-web.json", document.baseURI),
           )
             .then((r) => {
               if (!r.ok) throw Error(tr("Missing viewport resources", "缺少视口辅助资源"));
@@ -1216,6 +1230,7 @@ function App() {
               throw e;
             });
           const helperManifest = await helperData.current;
+          if (!current()) return;
           const helperAssets: typeof definitions = [],
             helperInstances: ((typeof instances)[number] & {
               castShadow?: boolean;
@@ -1267,6 +1282,7 @@ function App() {
             applyRenderMode(raw, "raster");
             await updateScene();
           }
+          if (!current()) return;
           submitPreview.current = updateScene;
           const world = snapshot.world ?? defaultWorld();
           const envBytes = world.environment.map
@@ -1288,6 +1304,7 @@ function App() {
               URL.revokeObjectURL(environmentCache.current.url);
             environmentCache.current = { bytes: envBytes, url };
           }
+          if (!current()) return;
           renderer.current.setEnvironment(environmentSettings(world));
           renderer.current.setClearColor([
             ...[1, 3, 5].map(
@@ -1341,7 +1358,15 @@ function App() {
             const b = renderer.current.getSceneAssetBounds(id);
             if (b) bounds[id] = b;
           }
-          if (alive.current && token === generation.current) {
+          if (current()) {
+            const imported = pendingGround.current;
+            pendingGround.current = null;
+            if (imported && imported === pendingFocus.current && bounds[imported] &&
+                history.finishImportGrounding(imported, bounds[imported].minimum[1], snapshot)) {
+              grounding = true; // Keep the loading state until the transform update completes.
+              refresh();
+              return; // Focus and draw only after the corrected transform is submitted.
+            }
             setAssetBounds(bounds);
             if (pendingFocus.current && !mainPreview) {
               const root =
@@ -1353,25 +1378,31 @@ function App() {
               focusCamera(to, root !== null);
             }
           }
+          if (!current()) return;
           if (instances.length && !mainPreview && raw.getRenderMode() === "raster" &&
-              assetKey !== preparedOutlineAssets.current) {
-            // Build both mask passes before picking is enabled. An unused ID
-            // activates the passes without highlighting anything in the scene.
+              assetKey !== preparedOutlineAssets.current && raw.getRasterCapabilities().deferred) {
+            // Compile both outline passes in the first visible frame. Use the real
+            // selection; an unmatched ID warms the hover mask without marking a mesh.
             let unusedId = "__nova_prepare_outlines";
             while (used.has(unusedId)) unusedId += "_";
+            const selected = subtreeIds(snapshot, selections);
+            const selectedIds = instances.filter(i => selected.has(i.id)).map(i => i.id);
             try {
-              raw.setSceneOutlines({ hoveredId: unusedId, selectedIds: [unusedId] });
+              raw.setSceneOutlines({ hoveredId: unusedId, selectedIds: selectedIds.length ? selectedIds : [unusedId] });
               if (await raw.drawFrame() === "rendered")
                 preparedOutlineAssets.current = assetKey;
             } catch {
-              // The ordinary scene frame must still render if outlines are unavailable.
-            } finally {
+              // A failed optional mask pass must not prevent viewing the asset.
               raw.setSceneOutlines({ hoveredId: "", selectedIds: [] });
+              await raw.drawFrame();
+            } finally {
+              raw.setSceneOutlines({ hoveredId: "", selectedIds });
             }
+          } else {
+            await raw.drawFrame();
           }
-          await raw.drawFrame();
           renderedAssets.current = assetKey;
-          if (alive.current && token === generation.current) {
+          if (current()) {
             setPreview(
               instances.length
                 ? `${instances.length} ${tr("model instances", "个模型实例")}`
@@ -1384,9 +1415,10 @@ function App() {
             );
           }
         } catch (e) {
-          if (alive.current) setStatus(`${tr("Scene rendering failed", "场景渲染失败")}: ${e}`);
+          if (current()) setStatus(`${tr("Scene rendering failed", "场景渲染失败")}: ${e}`);
         } finally {
-          if (alive.current && token === generation.current) {
+          if (current() && !grounding) {
+            syncingScene.current = false;
             setBusy(false);
             setSceneLoading(false);
           }
@@ -1461,7 +1493,6 @@ function App() {
       const doc = readGLB(bytes);
       const id = crypto.randomUUID();
       const sceneObjects = prepareGLTFImport(doc, id, () => crypto.randomUUID());
-      if (sceneObjects.changed) bytes = writeGLB(doc);
       const animated = !!(doc.json.animations?.length || doc.json.skins?.length);
       const hasMeshes = !!doc.json.meshes?.length;
       let model: ReturnType<typeof decodeModel> | null = null;
@@ -1472,21 +1503,27 @@ function App() {
       keptWhole ||= !!doc.json.extensions?.KHR_materials_variants;
       if (!animated && !keptWhole && (hasMeshes || !sceneObjects.nodes.length)) {
         try {
-          model = decodeModel(bytes);
+          model = decodeModel(doc);
         } catch (error) {
           if (!(error instanceof ModelExpansionBudgetError)) throw error;
           keptWhole = true;
         }
       }
+      if (sceneObjects.changed && hasMeshes && !model) bytes = writeGLB(doc);
       if (animated && renderer.current && renderer.current.getRenderMode() !== "raster")
         changeRenderMode("raster");
+      const singleModel = hasMeshes && !sceneObjects.nodes.length &&
+        doc.json.scenes?.[doc.json.scene ?? 0]?.nodes?.length === 1;
+      const initial = identity();
+      if (autoGround && singleModel && model && Math.abs(model.minimumY) > 1e-6)
+        initial.position[1] = -model.minimumY;
       let files: Record<string, Uint8Array> = {};
       edit((s) => {
         s.nodes.push({
           id,
           parentId: null,
           name: file.name.replace(/\.(glb|gltf|obj|stl|fbx|step|stp)$/i, ""),
-          transform: identity(),
+          transform: initial,
         });
         if (model) files = expandModel(s, id, model, () => crypto.randomUUID());
         else if (hasMeshes) {
@@ -1501,6 +1538,7 @@ function App() {
         }
       });
       Object.assign(assets.current, files);
+      pendingGround.current = autoGround && singleModel && !model ? id : null;
       if (keptWhole) setStatus(tr("Imported as one asset. Internal nodes and material slots are collapsed.", "模型已整体导入：内部节点和材质槽未展开"));
       pendingFocus.current = id;
       select(id);
@@ -1906,6 +1944,11 @@ function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
         e.preventDefault();
         treeCommand("duplicate");
+      }
+      if (e.key === "End" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+          !e.altKey && selections.length === 1 && !document.querySelector("dialog[open]")) {
+        e.preventDefault();
+        landSelection();
       }
       if (e.key === "Delete" && selections.length) {
         e.preventDefault();
@@ -2679,6 +2722,11 @@ function App() {
               <label><input type="checkbox" checked={moveSnap}
                 onChange={(e) => setMoveSnap(e.target.checked)} />{tr("Move snap (Shift toggles)", "移动吸附（Shift 临时切换）")}</label>
               <div className="viewport-snap">
+                <label><input type="checkbox" checked={autoGround}
+                  onChange={(e) => setAutoGround(e.target.checked)} />
+                  {tr("Auto Ground", "自动落地")}</label>
+              </div>
+              <div className="viewport-snap">
                 <label>
                   <input
                     type="checkbox"
@@ -3323,6 +3371,9 @@ function App() {
                 checked={assetsOpen}
                 onChange={(e) => setAssetsOpen(e.target.checked)}
               />
+            </label>
+            <label className="setting-row">{tr("Auto Ground", "自动落地")}<input
+              type="checkbox" checked={autoGround} onChange={(e) => setAutoGround(e.target.checked)} />
             </label>
             <label className="setting-row">{tr("Grid snap", "网格吸附")}<input
                 type="checkbox"

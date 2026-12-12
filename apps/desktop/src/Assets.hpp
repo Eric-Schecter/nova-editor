@@ -148,11 +148,11 @@ namespace editor::assets
             {
                 if (binSeen)
                     throw std::runtime_error("Duplicate BIN");
-                doc.bin = data;
+                doc.bin = std::move(data);
                 binSeen = true;
             }
             else
-                doc.extra.push_back({type, data});
+                doc.extra.push_back({type, std::move(data)});
             offset += length;
         }
         if (!jsonSeen || doc.json.at("asset").value("version", "") != "2.0")

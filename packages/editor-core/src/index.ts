@@ -60,6 +60,18 @@ export class EditorHistory {
     this.#scene = next;
     this.#future = [];
   }
+  // Intact models get their source bounds from Nova after the import commit.
+  // Finish that commit without creating an extra Undo step or changing later edits.
+  finishImportGrounding(id: string, minimumY: number, expected: Scene) {
+    if (this.isPreviewing || !Number.isFinite(minimumY) || Math.abs(minimumY) <= 1e-6 ||
+        JSON.stringify(this.#scene) !== JSON.stringify(expected)) return false;
+    const draft = this.scene;
+    const root = draft.nodes.find(n => n.id === id && n.assetId === id && !n.parentId);
+    if (!root || root.transform.position[1] !== 0) return false;
+    root.transform.position[1] = -minimumY;
+    this.#scene = validateScene(draft);
+    return true;
+  }
   undo() {
     this.cancelPreview();
     if (this.canUndo) {

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { decodeModel, expandModel } from "../packages/asset-system/model";
+import { decodeModel, expandModel, ModelExpansionBudgetError } from "../packages/asset-system/model";
 import {
   readGLB,
   writeGLB,
@@ -167,4 +167,50 @@ test("unsupported or malformed model structures reject before publishing a parti
     change(doc.json);
     assert.throws(() => decodeModel(writeGLB(doc)));
   }
+});
+
+test("reusing a parsed GLB leaves its source intact and produces identical editable slots", () => {
+  const doc = readGLB(bytes);
+  const before = writeGLB(doc);
+  assert.deepEqual(decodeModel(doc), decodeModel(bytes));
+  assert.deepEqual(writeGLB(doc), before);
+});
+
+test("a shared texture can exceed the expansion budget without masking a malformed final slot", () => {
+  const doc = readGLB(bytes);
+  const image = doc.json.bufferViews[doc.json.images[0].bufferView];
+  image.byteLength = 256 * 1024;
+  const bin = new Uint8Array(image.byteOffset + image.byteLength);
+  bin.set(doc.bin);
+  doc.bin = bin;
+  doc.json.buffers[0].byteLength = bin.length;
+  const slots = doc.json.meshes[1].primitives;
+  // Each editable slot would need its own copy of the texture (>120 MiB).
+  doc.json.meshes[1].primitives = Array(500).fill(slots[0]);
+  assert.throws(() => decodeModel(writeGLB(doc)), ModelExpansionBudgetError);
+  doc.json.meshes[1].primitives.push({ ...slots[0], material: 9999 });
+  assert.throws(() => decodeModel(writeGLB(doc)), /无效材质/);
+});
+
+test("import height tracks transformed vertices, including a translated parent", () => {
+  const doc = readGLB(bytes);
+  const before = decodeModel(bytes).minimumY;
+  const roots = doc.json.scenes[doc.json.scene ?? 0].nodes;
+  const parent = doc.json.nodes.push({ translation: [3, -7, 5], children: roots }) - 1;
+  doc.json.scenes[doc.json.scene ?? 0].nodes = [parent];
+  close([decodeModel(writeGLB(doc)).minimumY], [before - 7]);
+});
+
+test("intact model grounding belongs to import and cannot overwrite a later edit", () => {
+  const history = new EditorHistory();
+  history.commit(draft => Object.assign(draft, scene()));
+  const imported = history.scene;
+  assert.ok(history.finishImportGrounding("model", -2.5, imported));
+  history.undo();
+  assert.equal(history.scene.nodes.length, 0);
+  history.redo();
+  assert.deepEqual(history.scene.nodes[0].transform.position, [0, 2.5, 0]);
+  history.commit(draft => { draft.nodes[0].transform.position[1] = 8; });
+  assert.equal(history.finishImportGrounding("model", -2.5, imported), false);
+  assert.equal(history.scene.nodes[0].transform.position[1], 8);
 });

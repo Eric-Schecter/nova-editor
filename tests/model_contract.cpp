@@ -15,6 +15,31 @@ int main(int argc, char** argv)
         auto bytes = editor::assets::readBytes(std::filesystem::path(argv[1]) / "model-parts.glb");
         auto model = editor::assets::decodeModel(bytes);
         require(model.nodes.size() == 8 && model.parts.size() == 3, "Model structure mismatch");
+        auto shared = editor::assets::readGLB(bytes);
+        auto fromDocument = editor::assets::decodeModel(shared);
+        require(fromDocument.files == model.files && editor::assets::writeGLB(shared) == editor::assets::writeGLB(editor::assets::readGLB(bytes)),
+                "Part planning changed the original document or output");
+        // Many slots share one large image. Expanded copies would exceed the
+        // budget, even though the input itself remains only about one MiB.
+        auto& imageView = shared.json["bufferViews"][shared.json["images"][0]["bufferView"].get<size_t>()];
+        imageView["byteOffset"] = shared.bin.size();
+        imageView["byteLength"] = 1024 * 1024;
+        shared.bin.resize(shared.bin.size() + 1024 * 1024);
+        shared.json["buffers"][0]["byteLength"] = shared.bin.size();
+        auto& slots = shared.json["meshes"][1]["primitives"];
+        const auto duplicate = slots[0];
+        for (int i = 0; i < 120; ++i)
+            slots.push_back(duplicate);
+        bool budgetExceeded = false;
+        try { editor::assets::decodeModel(shared); }
+        catch (const editor::assets::ModelExpansionBudgetError&) { budgetExceeded = true; }
+        require(budgetExceeded, "Shared image expansion did not trigger intact import");
+        auto shifted = editor::assets::readGLB(bytes);
+        auto& roots = shifted.json["scenes"][shifted.json.value("scene", 0)]["nodes"];
+        shifted.json["nodes"].push_back({{"translation", {3, -7, 5}}, {"children", roots}});
+        roots = editor::Json::array({shifted.json["nodes"].size() - 1});
+        auto translated = editor::assets::decodeModel(editor::assets::writeGLB(shifted));
+        require(std::abs(translated.minimumY - model.minimumY + 7) < 1e-5, "Ground height missed parent transform");
         auto s               = editor::emptyScene();
         s["assets"]["model"] = {{"path", "assets/model.glb"}, {"sourceSpace", true}};
         s["nodes"].push_back(

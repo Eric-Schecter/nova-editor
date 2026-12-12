@@ -7,8 +7,9 @@ import {
 } from "../scene-schema/index";
 import { localMatrix, multiply } from "../scene-schema/transforms";
 import { decomposeTRS, assertEditable } from "../editor-core/src/hierarchy";
-// Package only this primitive and the images its material actually uses.
-function compactPart(doc: GLB): GLB {
+// Validate and remap only this primitive's resources. Keep views into the source
+// until we know whether the whole model fits the editable expansion budget.
+function planPart(doc: GLB) {
   const j = doc.json,
     p = j.meshes[0].primitives[0],
     views = new Map<number, number>(),
@@ -21,7 +22,7 @@ function compactPart(doc: GLB): GLB {
     sourceImages = j.images ?? [],
     sourceTextures = j.textures ?? [];
   let length = 0;
-  const chunks: Uint8Array[] = [];
+  const chunks: { offset: number; data: Uint8Array }[] = [];
   j.bufferViews = [];
   j.accessors = [];
   j.images = [];
@@ -41,10 +42,7 @@ function compactPart(doc: GLB): GLB {
     )
       throw Error("子网格缓冲越界");
     const offset = Math.ceil(length / 4) * 4;
-    chunks.push(
-      new Uint8Array(offset - length),
-      sourceBin.slice(start, start + v.byteLength),
-    );
+    chunks.push({ offset, data: sourceBin.subarray(start, start + v.byteLength) });
     length = offset + v.byteLength;
     const index = j.bufferViews.push({ ...v, byteOffset: offset }) - 1;
     views.set(id, index);
@@ -93,14 +91,8 @@ function compactPart(doc: GLB): GLB {
     }
   }
   materialTextures(j.materials[0]);
-  const bin = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bin.set(chunk, offset);
-    offset += chunk.length;
-  }
   j.buffers = [{ byteLength: length }];
-  return { json: j, bin, extra: [] };
+  return { json: j, length, chunks };
 }
 export type ModelPart = { key: string; name: string; bytes: Uint8Array };
 export type ModelNode = {
@@ -114,13 +106,15 @@ export type EditableModel = {
   nodes: ModelNode[];
   parts: ModelPart[];
   normalization: Transform;
+  minimumY: number;
 };
 // Each glTF primitive is a material slot. Keep its local geometry intact; move
 // the glTF transforms into editor nodes so picking and gizmos use the same world.
 export class ModelExpansionBudgetError extends Error {}
+const maxExpandedBytes = 120 * 1024 * 1024;
 
-export function decodeModel(bytes: Uint8Array): EditableModel {
-  const doc = readGLB(bytes),
+export function decodeModel(source: Uint8Array | GLB): EditableModel {
+  const doc = source instanceof Uint8Array ? readGLB(source) : source,
     j = doc.json;
   if (j.animations?.length || j.skins?.length)
     throw Error("暂不支持展开动画或蒙皮模型");
@@ -139,8 +133,9 @@ export function decodeModel(bytes: Uint8Array): EditableModel {
   const roots = j.scenes?.[j.scene ?? 0]?.nodes;
   if (!Array.isArray(roots)) throw Error("缺少模型场景");
   const nodes: ModelNode[] = [],
-    parts = new Map<string, ModelPart>(),
+    parts = new Map<string, { name: string; plan: ReturnType<typeof planPart> }>(),
     visited = new Set<number>();
+  let plannedBytes = 0;
   const min = [Infinity, Infinity, Infinity],
     max = [-Infinity, -Infinity, -Infinity];
   function visit(index: number, parent: string | null, world: number[]) {
@@ -237,14 +232,16 @@ export function decodeModel(bytes: Uint8Array): EditableModel {
           doc.bin.byteLength,
         );
         for (let v = 0; v < accessor.count; v++) {
-          const pos = [0, 1, 2].map((k) =>
-            data.getFloat32(start + v * stride + k * 4, true),
-          );
-          if (pos.some((x) => !Number.isFinite(x))) throw Error("无效模型顶点");
+          const offset = start + v * stride,
+            px = data.getFloat32(offset, true),
+            py = data.getFloat32(offset + 4, true),
+            pz = data.getFloat32(offset + 8, true);
+          if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz))
+            throw Error("无效模型顶点");
           for (let k = 0; k < 3; k++) {
             const x =
               nextWorld[12 + k] +
-              pos.reduce((s, x, c) => s + nextWorld[c * 4 + k] * x, 0);
+              (nextWorld[k] * px + nextWorld[k + 4] * py + nextWorld[k + 8] * pz);
             min[k] = Math.min(min[k], x);
             max[k] = Math.max(max[k], x);
           }
@@ -252,7 +249,8 @@ export function decodeModel(bytes: Uint8Array): EditableModel {
         const part = `mesh-${n.mesh}-${pi}`,
           name = `${mesh.name || n.name || "Mesh"} · ${pi + 1} · ${material.name || "Material"}`;
         if (!parts.has(part)) {
-          const json = structuredClone(j);
+          // Only the selected primitive and its material are mutated below.
+          const json = { ...j };
           json.nodes = [{ mesh: 0 }];
           json.scenes = [{ nodes: [0] }];
           json.scene = 0;
@@ -267,11 +265,9 @@ export function decodeModel(bytes: Uint8Array): EditableModel {
           delete json.skins;
           delete json.cameras;
           json.extras = { novaEditor: { version: 1, modelPart: true } };
-          parts.set(part, {
-            key: part,
-            name,
-            bytes: writeGLB(compactPart({ json, bin: doc.bin, extra: [] })),
-          });
+          const plan = planPart({ json, bin: doc.bin, extra: [] });
+          plannedBytes += plan.length;
+          parts.set(part, { name, plan });
         }
         nodes.push({
           key: `${key}-slot-${pi}`,
@@ -286,18 +282,25 @@ export function decodeModel(bytes: Uint8Array): EditableModel {
   }
   for (const root of roots) visit(root, null, localMatrix(identity()));
   if (!parts.size) throw Error("模型没有可编辑子网格");
-  if (
-    nodes.length > 4096 ||
-    [...parts.values()].reduce((sum, p) => sum + p.bytes.length, 0) >
-      120 * 1024 * 1024
-  )
+  if (nodes.length > 4096 || plannedBytes > maxExpandedBytes)
     throw new ModelExpansionBudgetError("展开后节点或资源超过预算（4096 节点 / 120 MiB）");
+  const encoded: ModelPart[] = [];
+  for (const [key, { name, plan }] of parts) {
+    const bin = new Uint8Array(plan.length);
+    for (const chunk of plan.chunks) bin.set(chunk.data, chunk.offset);
+    const bytes = writeGLB({ json: plan.json, bin, extra: [] });
+    // Include each GLB's JSON, headers and padding in the final budget.
+    plannedBytes += bytes.length - plan.length;
+    if (plannedBytes > maxExpandedBytes)
+      throw new ModelExpansionBudgetError("展开后节点或资源超过预算（4096 节点 / 120 MiB）");
+    encoded.push({ key, name, bytes });
+  }
   const half = Math.max(...max.map((x, k) => x - min[k])) / 2;
   if (!Number.isFinite(half) || half < 1e-8) throw Error("模型边界无效");
   const normalization = identity();
   normalization.scale = [1 / half, 1 / half, 1 / half];
   normalization.position = min.map((x, k) => -(x + max[k]) / (2 * half));
-  return { nodes, parts: [...parts.values()], normalization };
+  return { nodes, parts: encoded, normalization, minimumY: min[1] };
 }
 export function expandModel(
   scene: Scene,

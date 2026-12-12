@@ -1,3 +1,4 @@
+#include <utility>
 #include "ScenePreview.hpp"
 #include "FbxConversion.hpp"
 #include "ObjMaterials.hpp"
@@ -113,6 +114,8 @@ struct Editor
     }
     std::array<float, 4>   viewportRect{0, 24, 1110, 821};
     std::string            pendingFocus;
+    bool                   autoGround = true;
+    std::string            pendingGround;
     struct CameraFocus
     {
         editor::OrbitCamera from, to;
@@ -1184,9 +1187,9 @@ struct Editor
     void expandSelectedModel(const std::string& id)
     {
         auto doc   = selectedAsset(id);
-        auto model = editor::assets::decodeModel(editor::assets::writeGLB(doc));
+        auto model = editor::assets::decodeModel(doc);
         auto draft = history.scene;
-        auto files = editor::assets::expandModel(draft, id, model, uuid);
+        auto files = editor::assets::expandModel(draft, id, std::move(model), uuid);
         writeModelFiles(files);
         change([&](auto& s) { s = draft; });
         assetInspector.key.clear();
@@ -1360,7 +1363,6 @@ struct Editor
         auto doc = editor::assets::readGLB(bytes);
         const auto id = uuid();
         const auto sceneObjects = editor::assets::prepareGLTFImport(doc, id, uuid);
-        if (sceneObjects) bytes = editor::assets::writeGLB(doc);
         const bool hasMeshes = !doc.json.value("meshes", editor::Json::array()).empty();
         const bool animated = !doc.json.value("animations", editor::Json::array()).empty()
                            || !doc.json.value("skins", editor::Json::array()).empty();
@@ -1369,6 +1371,10 @@ struct Editor
         auto draft = history.scene;
         draft["nodes"].push_back(
           {{"id", id}, {"parentId", nullptr}, {"name", src.stem().string()}, {"transform", editor::identity()}});
+        const auto sceneIndex = doc.json.value("scene", size_t(0));
+        const bool groundImport = autoGround && hasMeshes && (!sceneObjects || sceneObjects->empty())
+          && doc.json.contains("scenes") && sceneIndex < doc.json["scenes"].size()
+          && doc.json["scenes"][sceneIndex].value("nodes", editor::Json::array()).size() == 1;
         bool keptWhole = false;
         for (const auto& mesh : doc.json.value("meshes", editor::Json::array()))
             for (const auto& primitive : mesh.value("primitives", editor::Json::array()))
@@ -1382,7 +1388,10 @@ struct Editor
         {
             try
             {
-                writeModelFiles(editor::assets::expandModel(draft, id, editor::assets::decodeModel(bytes), uuid));
+                auto model = editor::assets::decodeModel(doc);
+                if (groundImport && std::abs(model.minimumY) > 1e-6)
+                    draft["nodes"].back()["transform"]["position"][1] = -model.minimumY;
+                writeModelFiles(editor::assets::expandModel(draft, id, std::move(model), uuid));
             }
             catch (const editor::assets::ModelExpansionBudgetError&)
             {
@@ -1391,10 +1400,13 @@ struct Editor
         }
         if ((animated || keptWhole) && hasMeshes)
         {
+            if (sceneObjects) bytes = editor::assets::writeGLB(doc);
             auto path = "assets/" + id + ".glb";
             draft["assets"][id] = {{"path", path}, {"sourceSpace", true}, {"name", src.filename().string()}};
             draft["nodes"].back()["assetId"] = id;
-            writeModelFiles({{path, std::move(bytes)}});
+            std::map<std::string, editor::assets::Bytes> original;
+            original.emplace(path, std::move(bytes));
+            writeModelFiles(original);
         }
         if (sceneObjects && !sceneObjects->empty())
         {
@@ -1403,6 +1415,7 @@ struct Editor
         }
         change([&](auto& s) { s = draft; });
         select(id);
+        pendingGround = groundImport && (animated || keptWhole) ? id : "";
         pendingFocus = id;
         preview      = src.stem().string();
         sidebarTab   = 0;
@@ -1781,6 +1794,7 @@ struct Editor
                 editor::language::set(languageIndex == 1);
             editor::theme::heading(editor::language::text("View", "视图"));
             ImGui::Checkbox(editor::language::text("Asset drawer", "资源库抽屉"), &assetsOpen);
+            ImGui::Checkbox(editor::language::text("Auto Ground", "自动落地"), &autoGround);
             ImGui::Checkbox(editor::language::text("Grid snap", "网格吸附"), &tools.gridSnap);
             ImGui::Checkbox(editor::language::text("Move snap (Shift to toggle)", "移动吸附（Shift 临时切换）"), &tools.moveSnap);
             // Existing controls remain in the viewport too.
@@ -2450,6 +2464,8 @@ struct Editor
         {
             if ((ImGui::GetIO().KeyCtrl || ImGui::GetIO().KeySuper) && ImGui::IsKeyPressed(ImGuiKey_D))
                 action([this] { treeCommand("duplicate"); });
+            if (!runtimeScene && selections.size() == 1 && !selected.empty() && ImGui::IsKeyPressed(ImGuiKey_End, false))
+                action([this] { landSelected(); });
             if (ImGui::IsKeyPressed(ImGuiKey_Delete) && !selections.empty())
                 action([this] { treeCommand("delete"); });
         }
@@ -2548,6 +2564,7 @@ struct Editor
                 ImGui::CloseCurrentPopup();
             }
             ImGui::Separator();
+            ImGui::Checkbox(editor::language::text("Auto Ground", "自动落地"), &autoGround);
             ImGui::Checkbox(editor::language::text("Grid snap", "网格吸附"), &tools.gridSnap);
             ImGui::Checkbox(editor::language::text("Move snap (Shift to toggle)", "移动吸附（Shift 临时切换）"), &tools.moveSnap);
             ImGui::SetNextItemWidth(128);
@@ -2648,6 +2665,26 @@ struct Editor
             if (auto b = window->GetSceneAssetBounds(it.key()))
                 assetBounds[it.key()] = {
                   {b->minimum[0], b->minimum[1], b->minimum[2]}, {b->maximum[0], b->maximum[1], b->maximum[2]}};
+        // Intact assets get their source-space bounds only after SetScene.
+        if (!pendingGround.empty())
+        {
+            auto id = std::exchange(pendingGround, "");
+            auto b = assetBounds.find(id);
+            if (id == pendingFocus && b != assetBounds.end() && std::isfinite(b->second.minimum[1])
+                && std::abs(b->second.minimum[1]) > 1e-6)
+            {
+                for (auto& instance : instances)
+                    if (instance.id == id)
+                    {
+                        const auto y = -b->second.minimum[1];
+                        instance.world[13] = y;
+                        window->SetScene(assets, instances);
+                        for (auto& node : history.scene["nodes"])
+                            if (node["id"] == id) node["transform"]["position"][1] = y;
+                        break;
+                    }
+            }
+        }
         if (!pendingFocus.empty())
         {
             auto id = pendingFocus;
@@ -2867,6 +2904,8 @@ int main(int argc, char** argv)
             }
             else if (arg == "--frames" && i + 1 < argc)
                 limit = std::stoi(argv[++i]);
+            else if (arg == "--no-auto-ground")
+                editor.autoGround = false;
             else if (arg == "--model" && i + 1 < argc)
                 model = argv[++i];
             else if (arg == "--recovery-dir" && i + 1 < argc)
@@ -2875,7 +2914,7 @@ int main(int argc, char** argv)
                 std::snprintf(editor.projectPath, sizeof(editor.projectPath), "%s", argv[++i]);
             else
                 throw std::runtime_error(
-                  "Usage: nova_editor [--api auto|metal|vulkan|dx12] [--frames N] [--model file.gltf|file.glb] [--project "
+                  "Usage: nova_editor [--api auto|metal|vulkan|dx12] [--frames N] [--model file.gltf|file.glb] [--no-auto-ground] [--project "
                   "project.json] [--recovery-dir "
                   "directory]");
         }

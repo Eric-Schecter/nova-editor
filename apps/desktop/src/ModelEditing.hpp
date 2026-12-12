@@ -3,27 +3,40 @@
 #include "Hierarchy.hpp"
 namespace editor::assets
 {
-    inline GLB compactPart(GLB doc)
+    // Read resources from the shared source document. A slot only owns the
+    // views it references, even when the input contains hundreds of meshes.
+    struct ModelPartPlan
     {
-        auto&      j               = doc.json;
+        struct Slice { size_t source, target, length; };
+        Json json;
+        size_t size = 0;
+        std::vector<Slice> slices;
+
+        GLB materialize(const Bytes& source) &&
+        {
+            Bytes bin(size);
+            for (const auto& s : slices)
+                std::copy_n(source.begin() + s.source, s.length, bin.begin() + s.target);
+            return {std::move(json), std::move(bin), {}};
+        }
+    };
+    inline ModelPartPlan planModelPart(const GLB& source, Json j)
+    {
         auto&      p               = j["meshes"][0]["primitives"][0];
-        const auto sourceViews     = j.value("bufferViews", Json::array()),
-                   sourceAccessors = j.value("accessors", Json::array()),
-                   sourceImages = j.value("images", Json::array()), sourceTextures = j.value("textures", Json::array());
         std::map<size_t, size_t> views, accessors, images, textures;
-        Bytes                    bin;
+        ModelPartPlan plan;
         for (auto field : {"bufferViews", "accessors", "images", "textures"})
             j[field] = Json::array();
         auto view = [&](size_t id) -> size_t {
             if (views.count(id))
                 return views[id];
-            auto   v     = sourceViews.at(id);
+            auto   v     = source.json.at("bufferViews").at(id);
             size_t start = v.value("byteOffset", size_t(0)), length = v.at("byteLength");
-            if (v.at("buffer") != 0 || start > doc.bin.size() || length > doc.bin.size() - start)
+            if (v.at("buffer") != 0 || start > source.bin.size() || length > source.bin.size() - start)
                 throw std::runtime_error("Submesh buffer out of bounds");
-            bin.resize((bin.size() + 3) / 4 * 4);
-            auto offset = bin.size();
-            bin.insert(bin.end(), doc.bin.begin() + start, doc.bin.begin() + start + length);
+            auto offset = (plan.size + 3) / 4 * 4;
+            plan.slices.push_back({start, offset, length});
+            plan.size = offset + length;
             v["byteOffset"] = offset;
             auto index      = j["bufferViews"].size();
             j["bufferViews"].push_back(v);
@@ -33,7 +46,7 @@ namespace editor::assets
         auto accessor = [&](size_t id) -> size_t {
             if (accessors.count(id))
                 return accessors[id];
-            auto a = sourceAccessors.at(id);
+            auto a = source.json.at("accessors").at(id);
             if (a.contains("sparse"))
                 throw std::runtime_error("Sparse submesh data unsupported");
             a["bufferView"] = view(a.at("bufferView").get<size_t>());
@@ -60,17 +73,17 @@ namespace editor::assets
                         index = textures[old];
                     else
                     {
-                        auto   t      = sourceTextures.at(old);
-                        size_t source = t.at("source"), image;
-                        if (images.count(source))
-                            image = images[source];
+                        auto   t      = source.json.at("textures").at(old);
+                        size_t src    = t.at("source"), image;
+                        if (images.count(src))
+                            image = images[src];
                         else
                         {
-                            auto img          = sourceImages.at(source);
+                            auto img          = source.json.at("images").at(src);
                             img["bufferView"] = view(img.at("bufferView").get<size_t>());
                             image             = j["images"].size();
                             j["images"].push_back(img);
-                            images[source] = image;
+                            images[src] = image;
                         }
                         t["source"] = image;
                         index       = j["textures"].size();
@@ -84,10 +97,9 @@ namespace editor::assets
             }
         };
         materialTextures(j["materials"][0]);
-        j["buffers"] = Json::array({{{"byteLength", bin.size()}}});
-        doc.bin      = std::move(bin);
-        doc.extra.clear();
-        return doc;
+        j["buffers"] = Json::array({{{"byteLength", plan.size}}});
+        plan.json = std::move(j);
+        return plan;
     }
     struct ModelExpansionBudgetError : std::runtime_error
     {
@@ -97,10 +109,10 @@ namespace editor::assets
     {
         Json                         nodes = Json::array(), parts = Json::array(), normalization = identity();
         std::map<std::string, Bytes> files;
+        double minimumY = 0;
     };
-    inline EditableModel decodeModel(const Bytes& bytes)
+    inline EditableModel decodeModel(const GLB& doc)
     {
-        auto        doc = readGLB(bytes);
         const auto& j   = doc.json;
         if (!j.value("animations", Json::array()).empty() || !j.value("skins", Json::array()).empty())
             throw std::runtime_error("Cannot expand animated or skinned models");
@@ -114,6 +126,20 @@ namespace editor::assets
         for (const auto& i : j.value("images", Json::array()))
             if (i.contains("uri"))
                 throw std::runtime_error("Embedded textures required");
+        Json partTemplate = Json::object();
+        for (auto it = j.begin(); it != j.end(); ++it)
+        {
+            static const std::set<std::string> replaced = {
+              "bufferViews", "accessors", "textures", "images", "buffers", "materials", "meshes",
+              "nodes", "scenes", "scene", "animations", "skins", "cameras", "extras"};
+            if (!replaced.count(it.key()))
+                partTemplate[it.key()] = it.value();
+        }
+        partTemplate["nodes"] = Json::array({{{"mesh", 0}}});
+        partTemplate["scenes"] = Json::array({{{"nodes", {0}}}});
+        partTemplate["scene"] = 0;
+        partTemplate["extras"] = {{"novaEditor", {{"version", 1}, {"modelPart", true}}}};
+        std::map<std::string, ModelPartPlan> plans;
         EditableModel         result;
         std::set<size_t>      visited;
         std::array<double, 3> minimum{INFINITY, INFINITY, INFINITY}, maximum{-INFINITY, -INFINITY, -INFINITY};
@@ -210,22 +236,16 @@ namespace editor::assets
                     auto part = "mesh-" + std::to_string(mi) + "-" + std::to_string(pi),
                          name = mesh.value("name", n.value("name", std::string("Mesh"))) + " / "
                                 + std::to_string(pi + 1) + " / " + material.value("name", std::string("Material"));
-                    if (!result.files.count(part))
+                    if (!plans.count(part))
                     {
-                        auto out              = doc;
-                        out.json["nodes"]     = Json::array({{{"mesh", 0}}});
-                        out.json["scenes"]    = Json::array({{{"nodes", {0}}}});
-                        out.json["scene"]     = 0;
+                        auto out              = partTemplate;
                         auto primitive        = p;
                         primitive["material"] = 0;
-                        out.json["meshes"]    = Json::array(
+                        out["meshes"]         = Json::array(
                           {{{"name", mesh.value("name", std::string("Mesh"))},
                                {"primitives", Json::array({primitive})}}});
-                        out.json["materials"] = Json::array({material});
-                        for (auto field : {"animations", "skins", "cameras", "extras"})
-                            out.json.erase(field);
-                        out.json["extras"] = {{"novaEditor", {{"version", 1}, {"modelPart", true}}}};
-                        result.files[part] = writeGLB(compactPart(std::move(out)));
+                        out["materials"] = Json::array({material});
+                        plans.emplace(part, planModelPart(doc, std::move(out)));
                         result.parts.push_back({{"key", part}, {"name", name}});
                     }
                     result.nodes.push_back(
@@ -243,11 +263,8 @@ namespace editor::assets
             visit(root.get<size_t>(), nullptr, localMatrix(identity()));
         if (result.parts.empty())
             throw std::runtime_error("No editable submeshes");
-        size_t outputBytes = 0;
-        for (const auto& [key, bytes] : result.files)
-            outputBytes += bytes.size();
-        if (result.nodes.size() > 4096 || outputBytes > 120 * 1024 * 1024)
-            throw ModelExpansionBudgetError("Expanded model exceeds 4096 nodes / 120 MiB budget");
+        if (result.nodes.size() > 4096)
+            throw ModelExpansionBudgetError("Expanded model exceeds 4096 nodes");
         double half = 0;
         for (int k = 0; k < 3; k++)
             half = std::max(half, (maximum[k] - minimum[k]) * .5);
@@ -258,10 +275,34 @@ namespace editor::assets
             result.normalization["scale"][k]    = 1 / half;
             result.normalization["position"][k] = -(minimum[k] + maximum[k]) / (2 * half);
         }
+        result.minimumY = minimum[1];
+        // Shared textures can make a small source exceed the editing budget.
+        // Check all referenced BIN slices before copying any of them.
+        constexpr size_t budget = 120 * 1024 * 1024;
+        size_t remaining = budget;
+        for (const auto& [key, plan] : plans)
+        {
+            if (plan.size > remaining)
+                throw ModelExpansionBudgetError("Expanded model exceeds 120 MiB budget");
+            remaining -= plan.size;
+        }
+        remaining = budget;
+        for (auto& [key, plan] : plans)
+        {
+            auto bytes = writeGLB(std::move(plan).materialize(doc.bin));
+            if (bytes.size() > remaining)
+                throw ModelExpansionBudgetError("Expanded model exceeds 120 MiB budget");
+            remaining -= bytes.size();
+            result.files.emplace(key, std::move(bytes));
+        }
         return result;
     }
+    inline EditableModel decodeModel(const Bytes& bytes)
+    {
+        return decodeModel(readGLB(bytes));
+    }
     inline std::map<std::string, Bytes> expandModel(
-      Json& scene, const std::string& id, const EditableModel& model, const std::function<std::string()>& allocate)
+      Json& scene, const std::string& id, EditableModel model, const std::function<std::string()>& allocate)
     {
         assertEditable(scene, {id});
         size_t root = 0;
@@ -278,7 +319,7 @@ namespace editor::assets
             auto aid = allocate(), path = "assets/" + allocate() + ".glb";
             parts[p["key"]]      = aid;
             scene["assets"][aid] = {{"path", path}, {"sourceSpace", true}, {"name", p["name"]}};
-            files[path]          = model.files.at(p["key"].get<std::string>());
+            files[path]          = std::move(model.files.at(p["key"].get<std::string>()));
         }
         auto parent = id;
         if (!source)
