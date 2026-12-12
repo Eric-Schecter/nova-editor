@@ -1,7 +1,7 @@
 {
-  "version": "0.10.51",
-  "url": "https://github.com/Eric-Schecter/nova-render/releases/download/v0.10.51/nova-render-web-0.10.51.tgz",
-  "sha256": "1cdd8290d9066f78f52a4924c501346465ce10ee6584e650d1f460352256b939",
+  "version": "0.10.52",
+  "url": "https://github.com/Eric-Schecter/nova-render/releases/download/v0.10.52/nova-render-web-0.10.52.tgz",
+  "sha256": "0776e3594125616306aa56a6a94ad2293c2c91de0c954c2e8e0059f8dcf0362e",
   "files": {
     "apps/web/public/sdk/generated/aa-0.json": "f02d5a1d2c5bb807f785b9ded27f8d98a3f097f242dc5f873e37e8c33a577f98",
     "apps/web/public/sdk/generated/aa-1.json": "7c088550ff26a67ca42035c788ccd905270a307d25337c71beaad86e13e0dd84",
@@ -39,7 +39,7 @@
     "apps/web/public/sdk/generated/ao-prepare.json": "7330d161ffb61ee028694b7ce50fa08ece6457f03936d9d545d48159763d9b6e",
     "apps/web/public/sdk/generated/ao-pyramid.json": "53089cba84bcc7aac40422e3ed9fa7d9848400f96f98edaae204cf4c81c30a79",
     "apps/web/public/sdk/generated/denoise.json": "68b2464ba4ba333c944236bc6609811e9a5b0fcdebf1c7148063bbb6d8a4014f",
-    "apps/web/public/sdk/generated/manifest.json": "2d59689c9be990a0bc77da4b87f52a4e9eb8f800a6e122d9027a1f6e1409549b",
+    "apps/web/public/sdk/generated/manifest.json": "326f63fa744b51a3fbbe9bb6260189f990e90bf380f7222f17ac98a67d24b7ca",
     "apps/web/public/sdk/generated/mlt-bootstrap.json": "0ec5576b7c09c2f3dfa297dab415c26617229bfd383b3b6b74aec02380e7396c",
     "apps/web/public/sdk/generated/mlt-mutate.json": "b216ea292ce01a9b73ee9fd17ee47aa68b8b596f45c172ad5f72576d3c43e7be",
     "apps/web/public/sdk/generated/mlt-reduce.json": "6f87faf9284b6764b2d67578a3d2757defb6321e2bd0f5e8b3d3d5ef69ec5701",
@@ -92,11 +92,11 @@
     "apps/web/public/sdk/src/InstanceBVH.js": "d423ea0dd015df61e497d59097fee043fdbb93a5fdaa33fa92acfbd0f95b6b76",
     "apps/web/public/sdk/src/LightSampling.js": "923b2abb6165dd925da79ff75eacba6f9538c12042ac105a57672c946e10f287",
     "apps/web/public/sdk/src/Lighting.js": "44ee6016d41bd5306e02a55e6019b7a4cf6e5e82725791cbc7cf8332c16c5fa7",
-    "apps/web/public/sdk/src/MaterialData.js": "49a6563ac008f324bf429050683300188b9f2cc49187c81caef7dcb0523b79f9",
+    "apps/web/public/sdk/src/MaterialData.js": "0d064fc279b43db599926122d9186de255dfb779d9fd6cffe8d5b8acaf229627",
     "apps/web/public/sdk/src/MaterialImage.js": "bf5b8ae3d0576834c9a6e3783d179c950301f9bf38fcfc5ebffc765640302178",
     "apps/web/public/sdk/src/ModelData.js": "7eeee00c823744bd9eb5c0fa2b42cdb4abbf6a7a2928d1c3e9629b85f772e2ac",
     "apps/web/public/sdk/src/ModelVertex.js": "796e54be2f00e4b801919740168bef40020fe1e748a94fba70bd8fd2c327950e",
-    "apps/web/public/sdk/src/ModelView.js": "81105233200157cc743fda80e465fd3903fc85e6a9b85199a91bd7754a9f2b1d",
+    "apps/web/public/sdk/src/ModelView.js": "d310db58c484ab5f21fcdc8238f0ad14e623802cddfa95e7e149c90fe9b94c21",
     "apps/web/public/sdk/src/Nova.js": "b8e0bc2037bc1492dec89d3310005ed98c692383d742774489889b8c71b7c1e9",
     "apps/web/public/sdk/src/OrbitControls.js": "84c8b40bc89176c3614d7ac3d721bc9b634afec4e7aa9cd64bc4a8dbb6a1c4ed",
     "apps/web/public/sdk/src/ParameterPanel.js": "3ff35eba71eb51b99c9921d46e1a0976cf5462af0eb556aeaa282ae0ad9061ad",
@@ -119,7 +119,7 @@
     "apps/web/public/sdk/src/ScreenSpaceReflections.js": "535018f92ca06abba7290a0c23d07d818b3df3f45fb6415ae05da7d8d74035ca",
     "apps/web/public/sdk/src/ShadowSettings.js": "6d5bf123efed903a45189fc045cb7dd15ca25ca68ddb32e60b829391c2a2323e",
     "apps/web/public/sdk/src/ShadowView.js": "96aeb16863380ca9e04a9f73a5f75695aee4adea94d803e1079368a8a5fcd5e1",
-    "apps/web/public/sdk/src/TextureFiltering.js": "d64f36db6279255a7d5808dd50ff63e3dcff03cc194a58394f78ddc0b1ce7287",
+    "apps/web/public/sdk/src/TextureFiltering.js": "6366ff0297870a04599d4b2de31430a553f498e73da16dd693ab7ece75d1b15f",
     "apps/web/public/sdk/src/ViewportSurface.js": "88ad7ae4febe880491ef5619889db4b439c60a04cd418a59e186f9b4fd1d4525"
   }
 }
