@@ -26,7 +26,84 @@ function box(low, high, o, d, limit) {
   }
   return true
 }
+
+const medianLeafSize = 8
+
+// Partition by a total order. A leaf must keep the exact order produced by its
+// parent split, so sort when either child could be a leaf. Larger children
+// partition again on their own axis. Bound partition work on adversarial input.
+function splitMedian(ids, keys, first, count) {
+  const compare = (a, b) => keys[a] - keys[b] || a - b
+  let low = first
+  let high = first + count
+  const middle = first + Math.floor(count / 2)
+  let budget = count * 3
+  if (count >= 2 * (medianLeafSize + 1)) {
+    while (high - low > 16 && budget > 0) {
+      budget -= high - low
+      const pivot = ids[(low + high) >>> 1]
+      let i = low
+      let j = high - 1
+      while (i <= j) {
+        while (compare(ids[i], pivot) < 0) i++
+        while (compare(ids[j], pivot) > 0) j--
+        if (i <= j) {
+          const t = ids[i]
+          ids[i++] = ids[j]
+          ids[j--] = t
+        }
+      }
+      if (middle <= j) high = j + 1
+      else if (middle >= i) low = i
+      else return
+    }
+  }
+  const sorted = ids.slice(low, high).sort(compare)
+  for (let i = low; i < high; i++) ids[i] = sorted[i - low]
+}
+
+// Static meshes amortize SAH construction over picking, AO and shadow queries.
+export function pickStrategy(data, strategy) {
+  return strategy ?? (!data.animation && data.vertices.length / modelTriangleFloats >= 32_768 ? 'sah' : 'median')
+}
+
 export class PickMesh {
+  static fromBuffers(data, bounds, triangles) {
+    const mesh = Object.create(PickMesh.prototype)
+    mesh.data = data
+    mesh.triangles = triangles
+    mesh.nodes = []
+    for (let i = 0; i < bounds.length; i += 10) {
+      const node = {
+        minimum: [bounds[i], bounds[i + 1], bounds[i + 2]],
+        maximum: [bounds[i + 3], bounds[i + 4], bounds[i + 5]],
+        first: bounds[i + 6],
+        count: bounds[i + 7],
+      }
+      if (!node.count) {
+        node.left = bounds[i + 8]
+        node.right = bounds[i + 9]
+      }
+      mesh.nodes.push(node)
+    }
+    return mesh
+  }
+  toBuffers() {
+    // Bounds come from float vertices and the loader limits the mesh to
+    // 10 million corners, so both bounds and node indices fit exactly.
+    const bounds = new Float32Array(this.nodes.length * 10)
+    this.nodes.forEach((node, i) => {
+      const offset = i * 10
+      bounds.set(node.minimum, offset)
+      bounds.set(node.maximum, offset + 3)
+      bounds[offset + 6] = node.first
+      bounds[offset + 7] = node.count
+      bounds[offset + 8] = node.left ?? 0
+      bounds[offset + 9] = node.right ?? 0
+    })
+    return { bounds, triangles: Uint32Array.from(this.triangles) }
+  }
+
   constructor(data, strategy = 'median') {
     if (!data || data.vertices.length % modelTriangleFloats) throw Error('Invalid picking geometry')
     this.data = data
@@ -41,37 +118,36 @@ export class PickMesh {
     const offset = triangle * modelTriangleFloats + vertex * modelVertexFloats
     return Array.from(this.data.vertices.subarray(offset, offset + 3))
   }
-  build(first, count) {
+  build(first, count, keys = new Float64Array(this.data.vertices.length / modelTriangleFloats)) {
     const minimum = [Infinity, Infinity, Infinity],
       maximum = [-Infinity, -Infinity, -Infinity]
+    // Scan the interleaved vertex buffer directly. Each triangle is visited
+    // at every level; allocating three arrays per visit dominated large imports.
+    const vertices = this.data.vertices
     for (let i = first; i < first + count; i++)
       for (let j = 0; j < 3; j++) {
-        const p = this.point(this.triangles[i], j)
+        const offset = this.triangles[i] * modelTriangleFloats + j * modelVertexFloats
         for (let k = 0; k < 3; k++) {
-          minimum[k] = Math.min(minimum[k], p[k])
-          maximum[k] = Math.max(maximum[k], p[k])
+          minimum[k] = Math.min(minimum[k], vertices[offset + k])
+          maximum[k] = Math.max(maximum[k], vertices[offset + k])
         }
       }
     const index = this.nodes.length,
       node = { minimum, maximum, first, count }
     this.nodes.push(node)
-    if (count > 8) {
+    if (count > medianLeafSize) {
       let axis = 0
       for (let k = 1; k < 3; k++)
         if (maximum[k] - minimum[k] > maximum[axis] - minimum[axis]) axis = k
-      const centroid = (t) => {
-        let v = 0
-        for (let j = 0; j < 3; j++)
-          v += this.data.vertices[t * modelTriangleFloats + j * modelVertexFloats + axis]
-        return v
+      for (let i = first; i < first + count; i++) {
+        const triangle = this.triangles[i]
+        const at = triangle * modelTriangleFloats + axis
+        keys[triangle] = vertices[at] + vertices[at + modelVertexFloats] + vertices[at + 2 * modelVertexFloats]
       }
-      const sorted = this.triangles
-        .slice(first, first + count)
-        .sort((a, b) => centroid(a) - centroid(b) || a - b)
-      for (let i = 0; i < count; i++) this.triangles[first + i] = sorted[i]
+      splitMedian(this.triangles, keys, first, count)
       const half = Math.floor(count / 2)
-      node.left = this.build(first, half)
-      node.right = this.build(first + half, count - half)
+      node.left = this.build(first, half, keys)
+      node.right = this.build(first + half, count - half, keys)
       node.count = 0
     }
     return index
@@ -152,7 +228,7 @@ export class PickMesh {
         const v = (t * 3 + j) * modelVertexFloats,
           vertices = this.data.vertices
         const colorOffset = row + (j < 2 ? 8 + j * 4 : 24)
-        records.set(vertices.subarray(v + 16, v + 20), colorOffset)
+        for (let k = 0; k < 4; k++) records[colorOffset + k] = vertices[v + 16 + k]
         records[row + j * 2] = vertices[v + 12]
         records[row + j * 2 + 1] = vertices[v + 13]
         records[row + 43] = this.data.vertices[v + 3] - 1

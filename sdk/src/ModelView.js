@@ -1,19 +1,19 @@
 import { packToonRecords } from './MaterialData.js'
-import { canUseHalfReflections } from './RasterPipeline.js'
+import {
+  createModelPipelines, modelTextureBinding, gBufferBindings, halfGBufferBindings,
+} from './ModelPipelines.js'
 import { modelVertexFloats, modelTriangleFloats } from './ModelVertex.js'
 import { createHybridProbes, probeSceneBounds } from './HybridProbes.js'
 import { PickMesh } from './Picking.js'
-import { lightRecords } from './Lighting.js'
+import { lightRecords, maxSceneLights } from './Lighting.js'
 import { copyFog, copyShadows } from './Atmosphere.js'
-import { materialMipmaps } from './TextureFiltering.js'
+import { materialMipmaps, encodeMaterialMips } from './TextureFiltering.js'
 import { createAnimationPlayer, poseAnimationGeometry } from './AnimationData.js'
 import { createPathView } from './PathView.js'
-import { loadGLB, sceneUniforms } from './ModelData.js'
+import { loadSingleModel } from './GeometryLoader.js'
+import { sceneUniforms } from './ModelData.js'
 import { fallbackEnvironment } from './EnvironmentData.js'
 
-const modelTextureBinding = (i) => (i < 5 ? i + 2 : i + 23)
-const gBufferBindings = [17, 18, 19, 20, 21, 22, 23, 24, 31, 33, 34]
-const halfGBufferBindings = [...gBufferBindings, 32]
 function cubeTexture(device, data) {
   const texture = device.createTexture({
     size: [data.mips[0].size, data.mips[0].size, 6],
@@ -39,7 +39,7 @@ function cubeTexture(device, data) {
   }
 }
 export async function createModelView(device, context, url, shaderURL, suppliedData, loadOptions) {
-  const data = suppliedData || (await loadGLB(url, loadOptions)),
+  const data = suppliedData || (await loadSingleModel(url, loadOptions)),
     resources = []
   const hasSheen = data.materials?.some((material) => material.sheenColorFactor?.some((value) => value > 0))
   // Keep the inactive sheen lobe out of all lighting shaders, including the ray-hit paths.
@@ -84,20 +84,21 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
     pathView
   try {
     const animator = createAnimationPlayer(data)
-    const forwardShader = shaderURL.replace(/model\.json$/, materialShader('model') + '.json')
-    const response = await fetch(forwardShader)
-    if (!response.ok) throw Error('Missing model shader package: ' + shaderURL)
-    const shader = await response.json()
-    const makeBuffer = (bytes, usage, label) => {
+    const allocateBuffer = (size, usage, label) => {
       const buffer = device.createBuffer({
         label,
-        size: Math.max(modelVertexFloats * Float32Array.BYTES_PER_ELEMENT, bytes.byteLength),
+        size: Math.max(modelVertexFloats * Float32Array.BYTES_PER_ELEMENT, size),
         usage: usage | GPUBufferUsage.COPY_DST,
       })
       resources.push(buffer)
+      return buffer
+    }
+    const makeBuffer = (bytes, usage, label) => {
+      const buffer = allocateBuffer(bytes.byteLength, usage, label)
       if (bytes.byteLength) device.queue.writeBuffer(buffer, 0, bytes)
       return buffer
     }
+    let sliceStart = performance.now()
     const vertices = makeBuffer(data.vertices, GPUBufferUsage.STORAGE, 'Nova bind vertices'),
       uniform = makeBuffer(new Float32Array(96), GPUBufferUsage.UNIFORM, 'Nova scene uniforms'),
       skin = makeBuffer(
@@ -111,11 +112,14 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         'Nova joint palette',
       ),
       textures = []
+    let mipEncoder
+    // Leave room for input between large atlas uploads during scene creation.
     for (const [slot, image] of data.images.entries()) {
-      const levels = materialMipmaps(image, slot)
+      const gpuMips = image.pixels && image.width * image.height >= 2048 * 2048
+      const levels = gpuMips ? [image] : materialMipmaps(image, slot)
       const texture = device.createTexture({
         size: [image.width, image.height],
-        mipLevelCount: levels.length,
+        mipLevelCount: gpuMips ? 1 + Math.floor(Math.log2(Math.max(image.width, image.height))) : levels.length,
         format: slot === 0 || slot === 4 ? 'rgba8unorm-srgb' : 'rgba8unorm',
         usage:
           GPUTextureUsage.TEXTURE_BINDING |
@@ -131,7 +135,17 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
           { bytesPerRow: mip.width * 4 },
           [mip.width, mip.height],
         )
+      if (gpuMips) {
+        mipEncoder ??= device.createCommandEncoder()
+        encodeMaterialMips(device, mipEncoder, texture)
+      }
+      if (performance.now() - sliceStart >= 8) {
+        // A boosted scheduler.yield continuation can outrun timers for every mip chain.
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        sliceStart = performance.now()
+      }
     }
+    if (mipEncoder) device.queue.submit([mipEncoder.finish()])
     instanceBuffer = makeBuffer(new Float32Array(48), GPUBufferUsage.STORAGE, 'Nova instances')
     cube = cubeTexture(device, fallbackEnvironment)
     backgroundCube = cubeTexture(device, fallbackEnvironment)
@@ -147,67 +161,12 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
       )
     let lastScene, lastPalette, currentScene
     const aaPipelines = {}
-    const aaShaders = new Map()
-    function aaShader(name) {
-      if (!aaShaders.has(name)) {
-        const path = shaderURL.slice(0, shaderURL.lastIndexOf('/') + 1) + name + '.json'
-        aaShaders.set(
-          name,
-          fetch(path)
-            .then((response) => {
-              if (!response.ok) throw Error('Missing raster AA shader ' + name)
-              return response.json().then(({ vert, frag }) => ({ vert, frag }))
-            })
-            .catch((error) => {
-              aaShaders.delete(name)
-              throw error
-            }),
-        )
-      }
-      return aaShaders.get(name)
-    }
     let rayProvider, pathData
     let shadowClassify, shadowTrace, shadowWork
-    const layout = device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 15,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform', minBindingSize: 384 },
-        },
-        { binding: 16, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        {
-          binding: 0,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'uniform', minBindingSize: 384 },
-        },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        ...textures.map((_, i) => ({
-          binding: modelTextureBinding(i),
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float' },
-        })),
-        { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-        {
-          binding: 8,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: 'cube' },
-        },
-        {
-          binding: 9,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float', viewDimension: 'cube' },
-        },
-        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-        { binding: 11, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        { binding: 12, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        {
-          binding: 14,
-          visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
-          buffer: { type: 'read-only-storage' },
-        },
-      ],
-    })
+    const {
+      layout, gBufferLayout, opaqueColorLayout, halfGBufferLayout, probeLayout,
+      pipelineFor, sharedPipeline, aaShader, rasterPass, rasterKey,
+    } = createModelPipelines(device, textures.length, shaderURL, hasSheen)
     const sampler = device.createSampler({
       minFilter: 'linear',
       magFilter: 'linear',
@@ -237,25 +196,6 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
           { binding: 14, resource: { buffer: instanceBuffer } },
         ],
       })
-    const makeGBufferLayout = (bindings) =>
-      device.createBindGroupLayout({
-        entries: bindings.map((binding) => ({
-          binding,
-          visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: 'float' },
-        })),
-      })
-    const gBufferLayout = makeGBufferLayout(gBufferBindings)
-    const opaqueColorLayout = makeGBufferLayout([17])
-    const halfGBufferLayout = canUseHalfReflections(device.limits)
-      ? makeGBufferLayout(halfGBufferBindings)
-      : null
-    const probeLayout = device.createBindGroupLayout({
-      entries: [
-        { binding: 25, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        { binding: 26, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
-      ],
-    })
     let probes,
       probeDeferred,
       probeDeferredHalf,
@@ -266,106 +206,13 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
       probeLightingKey,
       probeEnabled
     let bindGroup = group(cube, backgroundCube)
-    async function pipelineFor(
-      shader,
-      sky = false,
-      samples = 1,
-      motion = false,
-      aa = false,
-      gbuffer = false,
-      deferred = false,
-      oit = false,
-      hybridShadow = false,
-      probe = false,
-      halfReflection = false,
-      halfCombine = false,
-      noDepth = false,
-    ) {
-      const vertex = device.createShaderModule({ code: shader.vert }),
-        fragment = device.createShaderModule({ code: shader.frag })
-      for (const module of [vertex, fragment]) {
-        const info = await module.getCompilationInfo()
-        const errors = info.messages.filter((m) => m.type === 'error')
-        if (errors.length) throw Error(errors.map((e) => e.message).join('\n'))
-      }
-      const surfaceLayout = halfCombine ? halfGBufferLayout : gBufferLayout
-      return device.createRenderPipelineAsync({
-        layout: device.createPipelineLayout({
-          bindGroupLayouts: probe
-            ? [layout, surfaceLayout, probeLayout]
-            : deferred || hybridShadow || halfReflection
-              ? [layout, surfaceLayout]
-              : oit
-                ? [layout, opaqueColorLayout]
-                : [layout],
-        }),
-        vertex: {
-          module: vertex,
-          entryPoint:
-            deferred || hybridShadow || halfReflection
-              ? 'SkyVSMain'
-              : motion
-                ? sky
-                  ? 'SkyVSMain'
-                  : 'MotionVSMain'
-                : sky
-                  ? 'SkyVSMain'
-                  : 'VSMain',
-        },
-        fragment: {
-          module: fragment,
-          entryPoint: halfReflection
-            ? halfReflection === 'ao'
-              ? 'HybridAOPSMain'
-              : 'HybridReflectionPSMain'
-            : hybridShadow
-              ? 'HybridShadowPSMain'
-              : oit
-                ? 'OITPSMain'
-                : deferred
-                  ? 'DeferredPSMain'
-                  : gbuffer
-                    ? 'GBufferPSMain'
-                    : motion
-                      ? sky
-                        ? 'SkyMotionPSMain'
-                        : 'MotionPSMain'
-                      : sky
-                        ? 'SkyPSMain'
-                        : 'PSMain',
-          targets: Array.from({ length: oit ? 2 : gbuffer ? 7 : hybridShadow ? 4 : 1 }, (_, i) => ({
-            ...(oit
-              ? {
-                  blend:
-                    i === 0
-                      ? {
-                          color: { srcFactor: 'one', dstFactor: 'one' },
-                          alpha: { srcFactor: 'one', dstFactor: 'one' },
-                        }
-                      : {
-                          color: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' },
-                          alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' },
-                        },
-                }
-              : {}),
-            format: aa ? 'rgba16float' : navigator.gpu.getPreferredCanvasFormat(),
-          })),
-        },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        multisample: { count: samples },
-        ...(halfReflection || noDepth
-          ? {}
-          : {
-              depthStencil: {
-                format: 'depth32float',
-                depthWriteEnabled: !sky && !deferred && !oit && !hybridShadow,
-                depthCompare:
-                  sky || deferred || hybridShadow ? 'always' : oit ? 'less-equal' : 'less',
-              },
-            }),
-      })
+    const rasterPipeline = (key) => aaPipelines[rasterKey(key, rasterLights)]
+    async function prepareRasterPass(key, lights = rasterLights) {
+      const slot = rasterKey(key, lights)
+      if (aaPipelines[slot] || disposed) return
+      aaPipelines[slot] = await rasterPass(key, lights)
     }
-    const pipeline = await pipelineFor(shader)
+    let pipeline
     let rasterLights = null,
       cachedBytes = new Float32Array(0),
       cachedShadows = new Float32Array(0)
@@ -533,6 +380,17 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
       record[47] = rasterLights === null ? 0 : 1
       device.queue.writeBuffer(instanceBuffer, rasterGlobals * 192, record)
     }
+    // Light and toon records follow the BVH. Changing the light count moves
+    // the toon tail, but leaves every byte up to the first light unchanged.
+    function writeLighting(records) {
+      const offset = cachedBytes.byteLength + 192 + cachedShadows.byteLength
+      const toonOffset = offset + records.byteLength
+      if (toonOffset + toonRecords.byteLength > instanceBuffer.size)
+        throw Error('Scene shadow resources exceed device storage buffer limit')
+      if (records.byteLength) device.queue.writeBuffer(instanceBuffer, offset, records)
+      if (toonRecords.byteLength) device.queue.writeBuffer(instanceBuffer, toonOffset, toonRecords)
+      encodedLights = records
+    }
     function uploadInstances(bytes, draws, shadowRecords = new Float32Array(0)) {
       cachedBytes = bytes
       cachedShadows = shadowRecords
@@ -542,16 +400,16 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
           ? 1
           : 0
       rasterGlobals = bytes.byteLength / 192
-      const size = Math.max(
-        192,
-        bytes.byteLength + 192 + shadowRecords.byteLength + encodedLights.byteLength + toonRecords.byteLength,
-      )
-      if (size > device.limits.maxStorageBufferBindingSize)
+      const fixedSize = bytes.byteLength + 192 + shadowRecords.byteLength + toonRecords.byteLength
+      const limit = Math.min(device.limits.maxStorageBufferBindingSize, device.limits.maxBufferSize)
+      if (fixedSize + encodedLights.byteLength > limit)
         throw Error('Scene shadow resources exceed device storage buffer limit')
-      if (instanceBuffer.size < size) {
+      // Reserve the light tail once. Do not upload a zero-filled copy of the BVH.
+      const capacity = Math.min(limit, fixedSize + maxSceneLights * 192)
+      if (instanceBuffer.size < capacity) {
         instanceBuffer.destroy()
-        instanceBuffer = makeBuffer(
-          new Uint8Array(size),
+        instanceBuffer = allocateBuffer(
+          capacity,
           GPUBufferUsage.STORAGE,
           'Nova instances and raster settings',
         )
@@ -560,14 +418,7 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
       if (bytes.byteLength) device.queue.writeBuffer(instanceBuffer, 0, bytes)
       if (shadowRecords.byteLength)
         device.queue.writeBuffer(instanceBuffer, bytes.byteLength + 192, shadowRecords)
-      if (encodedLights.byteLength)
-        device.queue.writeBuffer(
-          instanceBuffer,
-          bytes.byteLength + 192 + shadowRecords.byteLength,
-          encodedLights,
-        )
-      if (toonRecords.byteLength)
-        device.queue.writeBuffer(instanceBuffer, size - toonRecords.byteLength, toonRecords)
+      writeLighting(encodedLights)
       sceneDraws = draws
       writeGlobals()
     }
@@ -607,6 +458,12 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
     }
     return {
       data,
+      // Overlap compilation with scene preparation when a grid is enabled.
+      // Failed speculative builds are retried by the actual draw.
+      prepareGrid(lights) {
+        if (data.vertices.length) prepareRasterPass('gbuffer').catch(() => {})
+        prepareRasterPass('rasterDeferred', lights).catch(() => {})
+      },
       useDeferredMaterialLayers: !!hasSheen,
       setHybrid(settings) {
         if (
@@ -640,6 +497,9 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         const rasterShadow = passes.some((pass) => pass.program === -7 && !pass.sparseShadow)
         const needsSky = environment && settings.showBackground
         const pending = new Map()
+        const requireRaster = (key) => {
+          if (!rasterPipeline(key) && !pending.has(key)) pending.set(key, prepareRasterPass(key))
+        }
         const require = (key, shader, ...options) => {
           if (!aaPipelines[key] && !pending.has(key))
             pending.set(
@@ -652,20 +512,21 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         for (const pass of passes) {
           if (pass.program !== -1) continue
           const count = pass.ms ? 4 : 1
-          if (data.vertices.length)
-            require('model' + count, materialShader('model-aa'), false, count, false, true)
+          if (data.vertices.length) {
+            if (count === 1) requireRaster('model1')
+            else require('model4', materialShader('model-aa'), false, count, false, true)
+          }
           if (needsSky) require('sky' + count, 'sky-aa', true, count, false, true)
         }
         if (programs.has(-2)) {
           if (data.vertices.length) require('motion', 'model-motion', false, 1, true, true)
           if (needsSky) require('skyMotion', 'sky-motion', true, 1, true, true)
         }
-        if (programs.has(-4) && data.vertices.length)
-          require('gbuffer', 'model-gbuffer', false, 1, false, true, true)
-        if (programs.has(-5) && !(hybrid?.reflections && hybrid.halfResolutionReflections))
+        if (programs.has(-4) && data.vertices.length) requireRaster('gbuffer')
+        if (programs.has(-5) && !hybrid) requireRaster('rasterDeferred')
+        if (programs.has(-5) && hybrid && !(hybrid.reflections && hybrid.halfResolutionReflections))
           require('deferred', materialShader('model-deferred'), false, 1, false, true, false, true)
-        if (programs.has(-6) && data.vertices.length)
-          require('oit', materialShader('model-oit'), false, 1, false, true, false, false, true)
+        if (programs.has(-6) && data.vertices.length) requireRaster('oit')
         if (rasterShadow)
           require(
             halfShadows ? 'halfShadow' : hybrid ? 'hybridShadow' : 'shadowReplay',
@@ -893,7 +754,7 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
                         : probeDeferred
                       : half
                         ? aaPipelines.deferredHalf
-                        : aaPipelines.deferred,
+                        : hybrid ? aaPipelines.deferred : rasterPipeline('rasterDeferred'),
           )
           pass.draw(3)
           return
@@ -916,12 +777,12 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         if (data.vertices.length) {
           pass.setPipeline(
             oit
-              ? aaPipelines.oit
+              ? rasterPipeline('oit')
               : gbuffer
                 ? aaPipelines.gbuffer
                 : motion
                   ? aaPipelines.motion
-                  : aaPipelines['model' + count],
+                  : count === 1 ? rasterPipeline('model1') : aaPipelines.model4,
           )
           if (sceneDraws !== null) {
             for (const draw of sceneDraws) {
@@ -1062,9 +923,8 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         gridBackground = background
         if (rasterLights !== lights) {
           probes?.invalidate()
+          writeLighting(lightRecords(lights))
           rasterLights = lights
-          encodedLights = lightRecords(lights)
-          uploadInstances(cachedBytes, sceneDraws, cachedShadows)
         }
         rasterFog = copyFog(fog)
         rasterShadows = copyShadows(shadows)
@@ -1099,8 +959,13 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         outlinedIds = null
         uploadInstances(bytes, draws, shadowRecords)
       },
-      draw(camera, clear, width, height, lighting, light, settings) {
+      async draw(camera, clear, width, height, lighting, light, settings) {
         if (disposed) throw Error('Model has been disposed')
+        if (!pipeline) {
+          // SMAA and deferred views never draw directly to the canvas.
+          pipeline = await sharedPipeline('forward', await aaShader(materialShader('model')))
+          if (disposed) throw Error('Model has been disposed')
+        }
         if (data.skinInputs?.byteLength) device.queue.writeBuffer(joints, 0, data.jointMatrices)
         if (!depth || depth.width !== width || depth.height !== height) {
           depth?.destroy()

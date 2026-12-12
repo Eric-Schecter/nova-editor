@@ -10,6 +10,7 @@ export const materialTextureKeys = [
   'clearcoatRoughnessTexture',
   'clearcoatNormalTexture',
 ]
+const textureFields = [...materialTextureKeys, "transmissionTexture", "thicknessTexture", "specularTexture", "specularColorTexture", "sheenColorTexture", "sheenRoughnessTexture", "iridescenceTexture", "iridescenceThicknessTexture", "anisotropyTexture"]
 const defaults = [
   [255, 255, 255, 255],
   [128, 128, 255, 255],
@@ -218,7 +219,7 @@ export function validateMaterial(m) {
     range(out.hybridReflectionStrength, 1)
     out.hybridReflectionStrength = Math.fround(out.hybridReflectionStrength)
   }
-  for (const key of [...materialTextureKeys, "transmissionTexture", "thicknessTexture", "specularTexture", "specularColorTexture", "sheenColorTexture", "sheenRoughnessTexture", "iridescenceTexture", "iridescenceThicknessTexture", "anisotropyTexture"]) {
+  for (const key of textureFields) {
     const im = m[key]
     if (im == null) {
       out[key] = null
@@ -239,6 +240,38 @@ export function validateMaterial(m) {
   }
   return out
 }
+// Some slots also carry extension channels. Only copy unmodified RGBA
+// maps directly, otherwise the normal channel packer must run.
+function canCopyTile(m, slot) {
+  switch (slot) {
+    case 0: return true
+    case 1: return !m.specularTexture
+    case 2: return !m.thicknessTexture && !m.transmissionTexture
+    case 3: return !m.specularColorTexture
+    case 4: return !m.anisotropyTexture
+    case 5: return !m.sheenColorTexture
+    case 7: return !m.anisotropyTexture
+    default: return false
+  }
+}
+
+function copyTile(dst, width, x, y, src, size, slot) {
+  for (let py = 0; py < size + 4; py++) {
+    const from = Math.max(0, Math.min(size - 1, py - 2)) * size * 4
+    const to = ((y + py) * width + x) * 4
+    const right = to + (size + 2) * 4
+    dst.set(src.pixels.subarray(from, from + size * 4), to + 8)
+    // Metallic-roughness uses G/B. Absent thickness/transmission pack as white.
+    if (slot === 2) {
+      for (let i = to + 8; i < right; i += 4) dst[i] = dst[i + 3] = 255
+    }
+    for (let pad = 0; pad < 2; pad++) {
+      dst.copyWithin(to + pad * 4, to + 8, to + 12)
+      dst.copyWithin(right + pad * 4, right - 4, right)
+    }
+  }
+}
+
 export function packMaterials(data) {
   if (!data.materials?.length) return data
   if (data.materials.length > materialSlotLimit) throw Error('At most 512 material slots are supported')
@@ -252,21 +285,26 @@ export function packMaterials(data) {
     (m) => m.clearcoatTexture || m.clearcoatRoughnessTexture || m.clearcoatNormalTexture || m.sheenColorTexture || m.sheenRoughnessTexture || m.iridescenceTexture || m.iridescenceThicknessTexture || m.anisotropyTexture,
   )
   const mapCount = texturedCoat ? materialTextureKeys.length : 5
-  let tile = 1
-  for (const m of materials)
-    for (let k = 0; k < mapCount; k++) {
-      const im = m[materialTextureKeys[k]] || defaults[k]
-      tile = Math.max(tile, im.width, im.height)
+  // Keep small helper materials at their own resolution when a single
+  // large tile dominates the atlas. Use the regular grid for mixed scenes.
+  const sizes = materials.map((m) => {
+    let size = 1
+    for (const key of textureFields) {
+      const image = m[key]
+      if (image) size = Math.max(size, image.width, image.height)
     }
-  for (const m of materials)
-    for (const image of [m.transmissionTexture, m.thicknessTexture, m.specularTexture, m.specularColorTexture, m.sheenColorTexture, m.sheenRoughnessTexture, m.iridescenceTexture, m.iridescenceThicknessTexture, m.anisotropyTexture])
-      if (image) tile = Math.max(tile, image.width, image.height)
-  tile = Math.min(tile, 2048)
+    return Math.min(size, 2048)
+  })
+  let tile = Math.max(...sizes)
+  const largest = sizes.indexOf(tile)
+  const small = Math.max(1, ...sizes.filter((_, i) => i !== largest))
+  const compact = atlas && sizes.length > 1 && tile >= 64 && (small + 4) * (sizes.length - 1) <= tile + 4 &&
+    small <= tile / 4
   const cols = Math.ceil(Math.sqrt(materials.length)),
     rows = Math.ceil(materials.length / cols)
   let stride = tile + 4,
-    width = cols * stride,
-    height = rows * stride
+    width = compact ? stride : cols * stride,
+    height = compact ? stride + small + 4 : rows * stride
   while (
     atlas &&
     tile > 1 &&
@@ -287,8 +325,11 @@ export function packMaterials(data) {
   data.materialRecords = new Float32Array(materials.length * 48)
   materials.forEach((m, i) => {
     const record = data.materialRecords.subarray(i * 48, (i + 1) * 48),
-      x = (i % cols) * stride,
-      y = Math.floor(i / cols) * stride
+      helper = compact && i !== largest,
+      size = helper ? small : tile,
+      extent = size + 4,
+      x = compact ? (helper ? (i < largest ? i : i - 1) * extent : 0) : (i % cols) * stride,
+      y = compact ? (helper ? stride : 0) : Math.floor(i / cols) * stride
     for (const k of [0, 5, 10, 15, 16, 21, 26, 31]) record[k] = 1
     // Material records reuse the unused world matrix.
     record.set(m.specularColorFactor ?? [1, 1, 1], 0)
@@ -339,7 +380,7 @@ export function packMaterials(data) {
       (m.alphaCutoff ?? 0.5) * 0.25
     record.set(
       atlas
-        ? [(tile - 1) / width, (tile - 1) / height, (x + 2.5) / width, (y + 2.5) / height]
+        ? [(size - 1) / width, (size - 1) / height, (x + 2.5) / width, (y + 2.5) / height]
         : [1, 1, 0, 0],
       44,
     )
@@ -347,13 +388,30 @@ export function packMaterials(data) {
       for (let k = 0; k < mapCount; k++) {
         const src = m[materialTextureKeys[k]] || defaults[k],
           dst = data.images[k].pixels
-        const coordinate = (p, size) =>
-          Math.round(Math.max(0, Math.min(1, (p - 2) / Math.max(1, tile - 1))) * (size - 1))
+        // Solid maps cover whole tiles when another channel sets the resolution.
+        // Fill the padded tile directly, including white thickness/transmission.
+        if (size >= 32 && src.width === 1 && src.height === 1 && canCopyTile(m, k)) {
+          const pixel = new Uint8Array(src.pixels)
+          if (k === 2) pixel[0] = pixel[3] = 255
+          const value = new Uint32Array(pixel.buffer)[0]
+          const words = new Uint32Array(dst.buffer)
+          for (let row = 0; row < extent; row++) {
+            const start = (y + row) * width + x
+            words.fill(value, start, start + extent)
+          }
+          continue
+        }
+        if (src.width === size && src.height === size && canCopyTile(m, k)) {
+          copyTile(dst, width, x, y, src, size, k)
+          continue
+        }
+        const coordinate = (p, sourceSize) =>
+          Math.round(Math.max(0, Math.min(1, (p - 2) / Math.max(1, size - 1))) * (sourceSize - 1))
         const columns = Int32Array.from(
-          { length: stride },
+          { length: extent },
           (_, px) => coordinate(px, src.width) * 4,
         )
-        for (let py = 0; py < stride; py++) {
+        for (let py = 0; py < extent; py++) {
           const sourceRow = coordinate(py, src.height) * src.width * 4
           let to = ((y + py) * width + x) * 4
           for (let px = 0; px < columns.length; px++) {

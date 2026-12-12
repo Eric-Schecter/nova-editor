@@ -2,8 +2,9 @@ import { buildSceneGeometry } from './SceneGeometry.js'
 import { modelVertexFloats, modelTriangleFloats, shadowBVHByteLimit } from './ModelVertex.js'
 import { packMaterials, validateMaterial } from './MaterialData.js'
 import { createAnimationPlayer, evaluateAnimation, poseAnimationGeometry } from './AnimationData.js'
-import { PickMesh, pickScene } from './Picking.js'
-import { loadGLB, emptyModelData, multiply } from './ModelData.js'
+import { PickMesh, pickScene, pickStrategy } from './Picking.js'
+import { GeometryLoader } from './GeometryLoader.js'
+import { emptyModelData, multiply } from './ModelData.js'
 const cross = (a, b) => [
   a[1] * b[2] - a[2] * b[1],
   a[2] * b[0] - a[0] * b[2],
@@ -123,9 +124,9 @@ export class SceneData {
   key = ''
   shadowKey = ''
   model = null
-  async update(assets, input) {
+  async update(assets, input, releaseLoader) {
     const next = this.fork()
-    const result = await next.build(assets, input)
+    const result = await next.build(assets, input, releaseLoader)
     Object.assign(this, next)
     return result
   }
@@ -166,6 +167,7 @@ export class SceneData {
       ...old,
       data,
       picking: old.picking.refit(data),
+      shadowData: null,
       poseBounds: { minimum, maximum },
     })
     if (old.shadowNodes) {
@@ -182,7 +184,7 @@ export class SceneData {
     // Non-casting procedural poses leave instance transforms and shadow BVHs intact.
     return old.shadowNodes || this.players.size ? this.shadowInstances() : null
   }
-  async build(assets, input) {
+  async build(assets, input, releaseLoader = (loader) => loader.dispose()) {
     if (!Array.isArray(assets) || !Array.isArray(input))
       throw Error('Scene assets and instances must be arrays')
     input = input.map(
@@ -279,52 +281,57 @@ export class SceneData {
       [...referenced].some((id) => this.meshes.get(id)?.geometry !== geometries.get(id))
     if (rebuild) {
       const next = new Map()
-      for (const id of [...referenced].sort()) {
-        const previous = this.meshes.get(id),
-          geometry = geometries.get(id)
-        const overrideKey = JSON.stringify(lighting.get(id))
-        const reuse =
-          previous &&
-          previous.url === paths.get(id) &&
-          previous.materialVariant === variants.get(id) &&
-          previous.geometry === geometry &&
-          previous.overrideKey === overrideKey
-        let data = reuse
-          ? previous.data
-          : geometry
-            ? buildSceneGeometry(geometry)
-            : await loadGLB(paths.get(id), { pack: false, materialVariant: variants.get(id) })
-        if (!reuse && lighting.get(id).length) {
-          const materials = [...data.materials]
-          for (const [name, override] of lighting.get(id)) {
-            const slot = materials.findIndex((m) => m.name === name)
-            if (slot < 0 || materials.findIndex((m, i) => i > slot && m.name === name) >= 0)
-              throw Error('Scene material lighting requires a unique material name: ' + name)
-            materials[slot] = { ...materials[slot], ...override }
+      const loader = new GeometryLoader()
+      try {
+        for (const id of [...referenced].sort()) {
+          const previous = this.meshes.get(id),
+            geometry = geometries.get(id)
+          const overrideKey = JSON.stringify(lighting.get(id))
+          const reuse =
+            previous &&
+            previous.url === paths.get(id) &&
+            previous.materialVariant === variants.get(id) &&
+            previous.geometry === geometry &&
+            previous.overrideKey === overrideKey
+          const loaded = !reuse && !geometry
+            ? await loader.load(paths.get(id), {
+                materialVariant: variants.get(id),
+                strategy: strategies.get(id),
+                shadows: casters.has(id),
+              })
+            : null
+          let data = reuse ? previous.data : loaded?.data ?? buildSceneGeometry(geometry)
+          if (!reuse && lighting.get(id).length) {
+            const materials = [...data.materials]
+            for (const [name, override] of lighting.get(id)) {
+              const slot = materials.findIndex((m) => m.name === name)
+              if (slot < 0 || materials.findIndex((m, i) => i > slot && m.name === name) >= 0)
+                throw Error('Scene material lighting requires a unique material name: ' + name)
+              materials[slot] = { ...materials[slot], ...override }
+            }
+            data = { ...data, materials }
           }
-          data = { ...data, materials }
+          if (data.animation && !data.skinInputs) createAnimationPlayer(data)
+          const strategy = pickStrategy(data, strategies.get(id))
+          const keepTree = previous?.data === data && previous.strategy === strategy
+          const picking = keepTree ? previous.picking
+            : loaded?.bounds ? PickMesh.fromBuffers(data, loaded.bounds, loaded.triangles)
+            : new PickMesh(data, strategy)
+          next.set(id, {
+            data,
+            strategy,
+            url: paths.get(id),
+            geometry,
+            materialVariant: variants.get(id),
+            overrideKey,
+            picking,
+            shadowData: keepTree ? previous.shadowData : loaded?.shadowData,
+          })
         }
-        if (data.animation && !data.skinInputs) createAnimationPlayer(data)
-        // Larger static meshes amortize SAH construction and benefit from
-        // tighter bounds across the AO, shadow and reflection passes.
-        const strategy =
-          strategies.get(id) ??
-          (!data.animation && data.vertices.length / modelTriangleFloats >= 32_768
-            ? 'sah'
-            : 'median')
-        next.set(id, {
-          data,
-          strategy,
-          url: paths.get(id),
-          geometry,
-          materialVariant: variants.get(id),
-          overrideKey,
-          picking:
-            previous?.data === data && previous.strategy === strategy
-              ? previous.picking
-              : new PickMesh(data, strategy),
-        })
+      } finally {
+        releaseLoader(loader)
       }
+      const sliceStart = performance.now()
       const packed = emptyModelData()
       packed.materials = []
       packed.hasTransmission = [...next.values()].some((m) => m.data.hasTransmission)
@@ -361,6 +368,9 @@ export class SceneData {
         offset += m.data.vertices.length
       }
       packMaterials(packed)
+      // Let input and timers run between vertex/atlas packing and BVH assembly.
+      if (performance.now() - sliceStart >= 8)
+        await new Promise((resolve) => setTimeout(resolve, 0))
       this.model = packed
       this.meshes = next
       this.key = key
@@ -374,7 +384,7 @@ export class SceneData {
         next.set(id, m)
         if (!casters.has(id)) continue
         m.shadowFirst = shadowCount / 48
-        m.shadowData = m.picking.shadowRecords()
+        m.shadowData = mesh.shadowData ?? m.picking.shadowRecords()
         m.shadowNodes = m.picking.nodes.length
         shadowCount += m.shadowData.length
         if (shadowCount * 4 > shadowBVHByteLimit) throw Error('Scene shadow BVHs exceed 384 MiB')
