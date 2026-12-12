@@ -18,7 +18,7 @@ export default defineConfig(({ command }) => {
             chunk.type === "chunk" && chunk.facadeModuleId === resource("sdk/src/Nova.js"));
           const assets = [
             "viewport/manifest-web.json", "viewport/ground.glb", "viewport/axes.glb",
-            ...["model-no-sheen.json", "model-deferred-raster-no-sheen.json",
+            ...["model-aa-no-sheen.json", "model-deferred-raster-no-sheen.json",
               "model-gbuffer.json", "model-oit-no-sheen.json", "smaa-area.bin",
               "smaa-search.bin", ...[1, 3, 4, 5, 6, 8, 29].map(id => 'aa-' + id + '.json')].map(file => "sdk/generated/" + file),
           ].map(href => ({

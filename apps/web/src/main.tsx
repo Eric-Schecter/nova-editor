@@ -173,6 +173,7 @@ type Renderer = {
   setContinuousRendering: (enabled: boolean) => void;
   setAntiAliasing: (settings: { method: "smaa" }) => void;
   getRasterCapabilities: () => { deferred: boolean };
+  prepareRasterPipelines: (options: { deferred: boolean; transparency: boolean }) => Promise<void>;
   getViewportGrid: () => { enabled: boolean };
   setViewportGrid: (settings: {
     enabled: boolean; elevation: number; minorSpacing: number; majorSpacing: number;
@@ -1130,6 +1131,14 @@ function App() {
             // The editor already schedules frames and advances animation for every instance.
             next.setContinuousRendering(false);
             next.setAntiAliasing({ method: "smaa" });
+            if (linkedModelLoading || Object.keys(snapshot.assets).length) {
+              // The first model preview and the transparent ground share the
+              // same device. Let GLB preparation overlap their compilation.
+              void next.prepareRasterPipelines({
+                deferred: next.getRasterCapabilities().deferred,
+                transparency: true,
+              }).catch(() => {}); // drawFrame retries and reports any required pass.
+            }
             if (next.getRasterCapabilities().deferred)
               next.setViewportGrid({
                 enabled: true, elevation: -0.012, minorSpacing: 1, majorSpacing: 5,
