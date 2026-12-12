@@ -1,6 +1,6 @@
 # GitHub Release 配对依赖
 
-默认来源为 `Eric-Schecter/nova-render` 的正式 GitHub Release。配对的开发依赖由 `nova-sdk.lock.json` 锁定，目前为 0.10.34。Editor 网页版单独锁定到 Nova Web 0.10.54，光追实例共享局部空间 BLAS，路径追踪使用独立计算管线。版本、发布包哈希和部署文件哈希记录在 `nova-web-sdk.lock.json` 中。Web 模块和 shader 来自同一个发布包。
+默认来源为 `Eric-Schecter/nova-render` 的正式 GitHub Release。配对的开发依赖由 `nova-sdk.lock.json` 锁定，目前为 0.10.34。Editor 网页版单独锁定到 Nova Web 0.10.55，光追实例共享局部空间 BLAS，路径追踪使用独立计算管线。版本、发布包哈希和部署文件哈希记录在 `nova-web-sdk.lock.json` 中。Web 模块和 shader 来自同一个发布包。
 
 用 `?gpu-profile` 查看正常帧时，用 `?gpu-profile=shadows` 查看延迟光栅的独立阴影测量和半分辨率邻点失配率。各阶段显示完成时间增量，不能当作独占耗时。诊断额外提交 GPU 工作，不用于测 FPS。
 
