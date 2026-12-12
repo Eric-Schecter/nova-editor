@@ -918,8 +918,9 @@ header.menubar {
   position: absolute;
   top: calc(100% + 7px);
   left: 0;
-  width: max-content;
-  max-width: min(250px, 60vw);
+  width: min(220px, calc(100vw - 24px));
+  max-height: calc(100dvh - 148px);
+  overflow-y: auto;
   align-items: stretch;
   flex-direction: column;
   padding: 8px;
@@ -931,16 +932,27 @@ header.menubar {
 .viewport-actions[hidden] {
   display: none;
 }
+.viewport-actions select.projection-switch {
+  min-height: 27px;
+  font: inherit;
+  background: var(--field);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.viewport-actions label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.viewport-actions input[type="checkbox"] {
+  width: auto;
+}
 .viewport-snap {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.viewport-snap label {
-  display: flex;
-  align-items: center;
-  gap: 4px;
 }
 .sidebar .panel-title {
   min-height: 34px;

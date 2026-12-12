@@ -170,6 +170,7 @@ export function Viewport(props: Props) {
       const p = latest.current;
       if (p.resourceDrag || p.readOnly) return;
       if (!p.ready || drag.current || orbit.current) return;
+      p.onMotion();
       p.onCamera({
         ...p.camera,
         distance: Math.max(

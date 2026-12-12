@@ -15,6 +15,8 @@ Nova Editor is a 3D scene editor for desktop and web, powered by Nova Render. Im
 
 The interface defaults to English. To switch to Simplified Chinese, open **Settings → Language**.
 
+In the web editor, open **Viewport settings** in Raster mode. **Editing** adapts resolution during slow navigation and object drags, then restores it when you stop. **Presentation** keeps the original resolution throughout.
+
 ## Run locally
 
 Install Node.js and pnpm. Desktop builds also require CMake and a C++17 toolchain. The first build of the browser-based FBX converter requires Emscripten.

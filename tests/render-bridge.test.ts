@@ -5,6 +5,29 @@ import {
   renderCamera,
   previewMaterial,
 } from "../packages/render-contract/bridge";
+
+test("overlapping frames return before the GPU completes but report timing only after completion", async () => {
+  let finish!: () => void;
+  const completion = new Promise<void>(resolve => { finish = resolve; });
+  const submitted: boolean[] = [];
+  let reports = 0;
+  const editor = createEditorRenderer({
+    drawFrame: async (_: unknown, { overlap }: { overlap: boolean }) => {
+      submitted.push(overlap);
+      return "rendered";
+    },
+    waitIdle: () => completion,
+  }, () => reports++);
+  assert.equal(await editor.drawFrame({ overlap: true }), "rendered");
+  assert.equal(reports, 0);
+  finish();
+  await completion;
+  assert.equal(reports, 1);
+  await editor.drawFrame();
+  assert.equal(reports, 2);
+  assert.deepEqual(submitted, [true, false]);
+});
+
 test("editor camera/fog state maps to formal APIs and retains exact pole and orthographic navigation", () => {
   let camera: any, fog: any, environment: any;
   const raw = {

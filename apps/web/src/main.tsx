@@ -5,6 +5,7 @@ function loadSDK() {
 }
 
 import { profileRaster, type PassTiming } from "./gpu-profile";
+import { createRasterMotion, type RasterQuality } from "./raster-motion";
 import { fetchLinkedGLB } from "./linked-model";
 import { tr, useLanguage, setLanguage } from "./language";
 import { previewWorldMatrices } from "../../../packages/editor-core/src/scene-preview";
@@ -167,19 +168,20 @@ type Renderer = {
   getAnimationState: (id: string) => Playback;
   setAnimationState: (id: string, state: Partial<Playback>) => void;
   updateAnimations: (delta: number) => void;
-  drawFrame: () => Promise<unknown>;
+  drawFrame: (options?: { overlap: boolean }) => Promise<unknown>;
   getShadows: () => { samples: number; halfResolution: boolean };
   getRasterPassTiming: () => PassTiming | null;
   setContinuousRendering: (enabled: boolean) => void;
   setAntiAliasing: (settings: { method: "smaa" }) => void;
   getRasterCapabilities: () => { deferred: boolean };
-  prepareRasterPipelines: (options: { deferred: boolean; transparency: boolean }) => Promise<void>;
+  prepareRasterPipelines: (options: { forward: boolean; deferred: boolean; transparency: boolean }) => Promise<void>;
   getViewportGrid: () => { enabled: boolean };
   setViewportGrid: (settings: {
     enabled: boolean; elevation: number; minorSpacing: number; majorSpacing: number;
     lineWidth: number; minorColor: number[]; majorColor: number[];
   }) => void;
-  setRenderScale?: (scale: number) => void;
+  getRenderScale: () => number;
+  setRenderScale: (scale: number) => void;
   enableOrbitControls: () => void;
   dispose: () => void;
   setClearColor: (c: number[]) => void;
@@ -355,7 +357,8 @@ function App() {
     [renderingBusy, setBusy] = useState(false),
     [sceneLoading, setSceneLoading] = useState(false),
     [downloadPercent, setDownloadPercent] = useState(0),
-    [linkedModelLoading, setLinkedModelLoading] = useState(false),
+    [linkedModelLoading, setLinkedModelLoading] = useState(() =>
+      !!new URLSearchParams(window.location.search).get("glb")),
     [projectBusy, setProjectBusy] = useState(false),
     [resourceDrag, setResourceDrag] = useState<ResourceDrag | null>(null),
     [autoGround, setAutoGround] = useState(true),
@@ -365,6 +368,7 @@ function App() {
     [lit, setLit] = useState(true),
     [halfShadows, setHalfShadows] = useState(false),
     [renderMode, setRenderMode] = useState<RenderMode>("raster"),
+    [rasterQuality, setRasterQuality] = useState<RasterQuality>("editing"),
     [integrator, setIntegrator] = useState("path"),
     [light, setLight] = useState<LightingSettings>(defaultLighting),
     [sidebarTab, setSidebarTab] = useState<"scene" | "project" | "settings">(
@@ -396,7 +400,7 @@ function App() {
     setProfileResults([]);
     const report = (line: string) => setProfileResults(lines => [...lines, line]);
     try {
-      restoreMotionShadows();
+      rasterMotion.finish();
       await profileRaster(raw, cameraLatest.current, report);
     } catch (error) {
       report(String(error));
@@ -420,6 +424,7 @@ function App() {
 
   function recordViewportFrame(cost: number) {
     if (!alive.current || profiling.current || document.hidden) return;
+    rasterMotion.recordFrame(cost);
     const stats = frameStats.current;
     const now = performance.now();
     const interval = now - stats.last;
@@ -470,43 +475,21 @@ function App() {
   const select = (id: string | null) => selectMany(id ? [id] : []);
   const consumeAssetClick = useRef(false);
   const pendingGround = useRef<string | null>(null);
-  const pendingFocus = useRef<string | null>(null),
+  const pendingFocus = useRef<{ root: string | null; animate: boolean } | null>(null),
     cameraLatest = useRef(camera);
   const cameraFocus = useRef<{from: Camera; to: Camera; started: number} | null>(null);
-  const shadowMotion = useRef<{
-    renderer: Renderer;
-    halfResolution: boolean;
-    timer: number;
-  } | null>(null);
-  function restoreMotionShadows() {
-    const motion = shadowMotion.current;
-    if (!motion) return;
-    shadowMotion.current = null;
-    window.clearTimeout(motion.timer);
-    if (renderer.current === motion.renderer) {
-      motion.renderer.setShadows({ samples: 2, halfResolution: motion.halfResolution });
-      requestViewportFrame();
-    }
-  }
+  const [rasterMotion] = useState(() => createRasterMotion(requestViewportFrame));
   function noteViewportMotion() {
     const raw = renderer.current;
-    if (!raw || raw.getRenderMode() !== "raster" || profiling.current) return;
-    if (!shadowMotion.current) {
-      const { halfResolution } = raw.getShadows();
-      raw.setShadows({ samples: 1, halfResolution: false });
-      shadowMotion.current = { renderer: raw, halfResolution, timer: 0 };
-    }
-    window.clearTimeout(shadowMotion.current.timer);
-    shadowMotion.current.timer = window.setTimeout(restoreMotionShadows, 220);
+    if (raw && !profiling.current) rasterMotion.move(raw, rasterQuality);
   }
   useEffect(() => {
-    window.addEventListener("blur", restoreMotionShadows);
+    window.addEventListener("blur", rasterMotion.finish);
     return () => {
-      window.removeEventListener("blur", restoreMotionShadows);
-      if (shadowMotion.current) window.clearTimeout(shadowMotion.current.timer);
-      shadowMotion.current = null;
+      window.removeEventListener("blur", rasterMotion.finish);
+      rasterMotion.finish();
     };
-  }, []);
+  }, [rasterMotion]);
   const preparedOutlineAssets = useRef("");
   const renderedAssets = useRef("");
   cameraLatest.current = camera;
@@ -655,7 +638,7 @@ function App() {
           if (mode === "hybrid" && (invalidated || active)) hybridFrames = 8;
           if (invalidated || active || hybridFrames > 0 ||
               (mode === "ray-tracing" && raw.getAccumulatedSamples() < 64)) {
-            const result = await raw.drawFrame();
+            const result = await raw.drawFrame({ overlap: rasterMotion.overlap });
             if (hybridFrames > 0) hybridFrames = result === "rendered" ? hybridFrames - 1 : 0;
             if (result !== "rendered" && !active && !viewportDirty.current) {
               drawing = false;
@@ -850,7 +833,7 @@ function App() {
             denoise: true,
           });
         }
-        restoreMotionShadows();
+        rasterMotion.finish();
         const wasRayTracing = raw.getRenderMode() === "ray-tracing";
         applyRenderMode(raw, mode);
         if (wasRayTracing) await submitPreview.current?.();
@@ -904,8 +887,8 @@ function App() {
   }
   function changeShadowResolution(halfResolution: boolean) {
     try {
-      if (shadowMotion.current) shadowMotion.current.halfResolution = halfResolution;
-      else renderer.current?.setShadows({ halfResolution });
+      rasterMotion.finish();
+      renderer.current?.setShadows({ halfResolution });
       setHalfShadows(halfResolution);
       requestViewportFrame();
     } catch (e) {
@@ -996,7 +979,7 @@ function App() {
         history.preview(draft => applySelectionEdits(draft, latest));
         await submitPreview.current(worldMatrices(history.scene));
         if (preview !== transformPreview.current || !history.isPreviewing) break;
-        await renderer.current.drawFrame();
+        await renderer.current.drawFrame({ overlap: rasterMotion.overlap });
         const now = performance.now();
         if (now - preview.lastRefresh >= 80 && preview === transformPreview.current) {
           preview.lastRefresh = now;
@@ -1132,10 +1115,12 @@ function App() {
             next.setContinuousRendering(false);
             next.setAntiAliasing({ method: "smaa" });
             if (linkedModelLoading || Object.keys(snapshot.assets).length) {
-              // The first model preview and the transparent ground share the
-              // same device. Let GLB preparation overlap their compilation.
+              // The grid uses deferred rendering where available. Warm only
+              // the passes needed for the complete viewport during GLB loading.
+              const { deferred } = next.getRasterCapabilities();
               void next.prepareRasterPipelines({
-                deferred: next.getRasterCapabilities().deferred,
+                forward: !deferred,
+                deferred,
                 transparency: true,
               }).catch(() => {}); // drawFrame retries and reports any required pass.
             }
@@ -1146,7 +1131,7 @@ function App() {
                 majorColor: [0.065, 0.075, 0.095, 0.78],
               });
             if (window.matchMedia("(pointer: coarse)").matches)
-              next.setRenderScale?.(Math.min(1, 1.5 / (window.devicePixelRatio || 1)));
+              next.setRenderScale(Math.min(1, 1.5 / (window.devicePixelRatio || 1)));
             next.setClearColor([0.6, 0.6, 0.6, 1]);
             next.setLighting(lit ? "pbr" : "unlit");
             next.setDirectionalLight(rendererLight(light));
@@ -1164,9 +1149,9 @@ function App() {
             next.setCamera(camera);
             renderer.current = next;
           }
-          // A linked model can finish loading while we acquire the GPU. Reuse the
-          // device, but skip building the now obsolete helper-only scene.
-          if (!current()) return;
+          // Acquire the device in parallel with a linked download. Don't let
+          // an empty scene's pipeline compilation block the model behind it.
+          if (!current() || linkedModelLoading) return;
           const definitions = Object.entries(snapshot.assets).map(([id, a]) => {
             const data = bytes[a.path];
             if (!data) throw Error(`${tr("Missing asset", "缺少资产")} ${a.path}`);
@@ -1292,7 +1277,6 @@ function App() {
             await updateScene();
           }
           if (!current()) return;
-          submitPreview.current = updateScene;
           const world = snapshot.world ?? defaultWorld();
           const envBytes = world.environment.map
             ? bytes[world.environment.map]
@@ -1370,7 +1354,7 @@ function App() {
           if (current()) {
             const imported = pendingGround.current;
             pendingGround.current = null;
-            if (imported && imported === pendingFocus.current && bounds[imported] &&
+            if (imported && imported === pendingFocus.current?.root && bounds[imported] &&
                 history.finishImportGrounding(imported, bounds[imported].minimum[1], snapshot)) {
               grounding = true; // Keep the loading state until the transform update completes.
               refresh();
@@ -1378,19 +1362,19 @@ function App() {
             }
             setAssetBounds(bounds);
             if (pendingFocus.current && !mainPreview) {
-              const root =
-                pendingFocus.current === "*" ? null : pendingFocus.current;
+              const { root, animate } = pendingFocus.current;
               pendingFocus.current = null;
               const r = canvas.current!.getBoundingClientRect();
               const to = frameBounds(cameraLatest.current, sceneBounds(snapshot, bounds, root),
                 { width: r.width, height: r.height });
-              focusCamera(to, root !== null);
+              focusCamera(to, animate);
             }
           }
           if (!current()) return;
+          submitPreview.current = updateScene;
           if (instances.length && !mainPreview && raw.getRenderMode() === "raster" &&
               assetKey !== preparedOutlineAssets.current && raw.getRasterCapabilities().deferred) {
-            // Compile both outline passes in the first visible frame. Use the real
+            // Compile both outline passes in the first full frame. Use the real
             // selection; an unmatched ID warms the hover mask without marking a mesh.
             let unusedId = "__nova_prepare_outlines";
             while (used.has(unusedId)) unusedId += "_";
@@ -1429,11 +1413,11 @@ function App() {
           if (current() && !grounding) {
             syncingScene.current = false;
             setBusy(false);
-            setSceneLoading(false);
+            if (!linkedModelLoading) setSceneLoading(false);
           }
         }
       });
-  }, [syncKey, mainPreview]);
+  }, [syncKey, mainPreview, linkedModelLoading]);
   function applyWorld(world: WorldSettings) {
     const valid = validateWorld(world);
     history.commit((s) => {
@@ -1526,6 +1510,7 @@ function App() {
       const initial = identity();
       if (autoGround && singleModel && model && Math.abs(model.minimumY) > 1e-6)
         initial.position[1] = -model.minimumY;
+      const firstModel = hasMeshes && !Object.keys(history.scene.assets).length;
       let files: Record<string, Uint8Array> = {};
       edit((s) => {
         s.nodes.push({
@@ -1549,7 +1534,8 @@ function App() {
       Object.assign(assets.current, files);
       pendingGround.current = autoGround && singleModel && !model ? id : null;
       if (keptWhole) setStatus(tr("Imported as one asset. Internal nodes and material slots are collapsed.", "模型已整体导入：内部节点和材质槽未展开"));
-      pendingFocus.current = id;
+      // Frame the first model before drawing. Ease into later additions.
+      pendingFocus.current = { root: id, animate: !firstModel };
       select(id);
       setSidebarTab("scene");
     } catch (e) {
@@ -1562,6 +1548,7 @@ function App() {
     const opener = window.opener;
     if (sender && opener && (sender === "https://eric-schecter.github.io" ||
         /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(sender))) {
+      setLinkedModelLoading(false);
       const receive = (event: MessageEvent) => {
         if (event.source !== opener || event.origin !== sender || event.data?.type !== "shipyard-model") return;
         const file = event.data.file;
@@ -1578,7 +1565,6 @@ function App() {
     if (!value) return;
     documentIO.current = true;
     setProjectBusy(true);
-    setLinkedModelLoading(true);
     void (async () => {
       try {
         const file = await fetchLinkedGLB(value, document.baseURI, setDownloadPercent);
@@ -1615,7 +1601,7 @@ function App() {
       setAssetsOpen(Object.keys(next.scene.assets).length > 0);
       assets.current = next.assets;
       saved.current = JSON.stringify(next.scene);
-      pendingFocus.current = "*";
+      pendingFocus.current = { root: null, animate: false };
       select(null);
       refresh();
       setSidebarTab("scene");
@@ -1931,7 +1917,7 @@ function App() {
       assets.current = value.assets;
       saved.current = value.savedSnapshot;
       select(null);
-      pendingFocus.current = "*";
+      pendingFocus.current = { root: null, animate: false };
       refresh();
       setStatus(tr("Recovered. Save the project to keep the changes.", "已恢复；请保存项目以完成落盘"));
     } catch (e) {
@@ -2132,7 +2118,7 @@ function App() {
         transform.position[1] = groundOffset(geometry);
         s.nodes.push({ id, parentId: null, name, assetId: id, transform });
       });
-      pendingFocus.current = id;
+      pendingFocus.current = { root: id, animate: true };
       select(id);
       setSidebarTab("scene");
       setInspectorTab("geometry");
@@ -2670,6 +2656,22 @@ function App() {
                 <option value="ray-tracing">{tr("Ray tracing", "光追")}</option>
                 <option value="hybrid">Hybrid</option>
               </select>
+              {renderMode === "raster" && (
+                <select
+                  className="projection-switch"
+                  aria-label={tr("Raster quality", "光栅画质")}
+                  title={tr("Editing adjusts resolution when frame rates drop during navigation or dragging. Presentation keeps full resolution.", "编辑时遇到掉帧会临时降低视口分辨率，展示时保持原始分辨率。")}
+                  value={rasterQuality}
+                  disabled={busy || history.isPreviewing}
+                  onChange={(e) => {
+                    rasterMotion.finish();
+                    setRasterQuality(e.target.value as RasterQuality);
+                  }}
+                >
+                  <option value="editing">{tr("Editing · Adaptive", "编辑 · 自适应")}</option>
+                  <option value="presentation">{tr("Presentation · Full resolution", "展示 · 原始分辨率")}</option>
+                </select>
+              )}
               {renderMode === "ray-tracing" && (
                 <select
                   className="projection-switch"
@@ -2845,10 +2847,10 @@ function App() {
             title={tr("Left: select · Middle: pan · Right: orbit · Wheel: zoom", "左键选择 · 中键平移 · 右键环绕 · 滚轮缩放")}
           >
             <span>
-              {!scene.nodes.length && !projectBusy
-                ? tr("Empty scene", "空场景")
-                : sceneLoading
-                  ? tr("Loading…", "正在加载…")
+              {linkedModelLoading || sceneLoading
+                ? tr("Loading…", "正在加载…")
+                : !scene.nodes.length && !projectBusy
+                  ? tr("Empty scene", "空场景")
                   : scene.nodes.length && preview.match(/^\d+ /)
                     ? preview.replace(/(model instances|个模型实例)$/, tr("model instances", "个模型实例"))
                     : preview}

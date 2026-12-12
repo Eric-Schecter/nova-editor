@@ -20,10 +20,16 @@ export function renderCamera(camera: Camera) {
 }
 export function createEditorRenderer(raw: any, onRendered?: (elapsedMs: number) => void) {
   const overrides: Record<string, unknown> = {
-    drawFrame: async () => {
+    drawFrame: async ({ overlap = false } = {}) => {
       const started = performance.now();
-      const result = await raw.drawFrame();
-      if (result === "rendered") onRendered?.(performance.now() - started);
+      const result = await raw.drawFrame(undefined, { overlap });
+      if (result === "rendered" && onRendered) {
+        const report = () => onRendered(performance.now() - started);
+        // With overlap Nova waits for the preceding frame. Measure this frame's
+        // completion separately so timing does not block the next animation frame.
+        if (overlap) void raw.waitIdle().then(report, () => {});
+        else report();
+      }
       return result;
     },
     setCamera: (camera: Camera) => raw.setViewCamera(renderCamera(camera)),

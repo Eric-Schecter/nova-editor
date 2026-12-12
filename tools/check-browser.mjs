@@ -30,14 +30,30 @@ try {
       configurable: true,
     }),
   );
-  await page.addInitScript(() => localStorage.setItem("nova-editor.language", "zh"));
+  await page.addInitScript(() => {
+    localStorage.setItem("nova-editor.language", "zh");
+  });
   await page.goto(base);
+  await page.waitForSelector(".viewport-footer");
+  await page.waitForSelector(".viewport-loading", { state: "detached" });
+  // The first visible state after loading must already be the complete scene.
+  await page.evaluate(() => {
+    const viewport = document.querySelector(".viewport");
+    const observer = new MutationObserver(() => {
+      const label = viewport.querySelector(".viewport-footer span")?.textContent;
+      if (viewport.querySelector(".viewport-loading") || label === "空场景") return;
+      window.firstSceneLabel = label;
+      observer.disconnect();
+    });
+    observer.observe(viewport, { childList: true, characterData: true, subtree: true });
+  });
   await page
     .locator('#model-import')
     .setInputFiles(resolve("tests/fixtures/material-dual.glb"));
   await page
     .getByText("2 个模型实例", { exact: true })
     .waitFor({ timeout: 120000 });
+  assert.equal(await page.evaluate(() => window.firstSceneLabel), "2 个模型实例");
   const ready = async () => {
     await page.waitForTimeout(100);
     await page.waitForFunction(
@@ -100,6 +116,11 @@ try {
   await capture("runtime-texture");
   const settings = page.getByRole("button", { name: "视口设置" });
   await settings.click();
+  const quality = page.getByLabel("光栅画质", { exact: true });
+  assert.equal(await quality.inputValue(), "editing");
+  await quality.selectOption("presentation");
+  assert.equal(await quality.inputValue(), "presentation");
+  await quality.selectOption("editing");
   await page.getByRole("button", { name: "切换投影模式" }).click();
   await settings.click();
   await ready();
