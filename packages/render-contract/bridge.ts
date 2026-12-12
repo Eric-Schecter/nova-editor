@@ -18,11 +18,12 @@ export function renderCamera(camera: Camera) {
     exposure: camera.exposure,
   };
 }
-export function createEditorRenderer(raw: any, onRendered?: () => void) {
+export function createEditorRenderer(raw: any, onRendered?: (elapsedMs: number) => void) {
   const overrides: Record<string, unknown> = {
     drawFrame: async () => {
+      const started = performance.now();
       const result = await raw.drawFrame();
-      if (result === "rendered") onRendered?.();
+      if (result === "rendered") onRendered?.(performance.now() - started);
       return result;
     },
     setCamera: (camera: Camera) => raw.setViewCamera(renderCamera(camera)),

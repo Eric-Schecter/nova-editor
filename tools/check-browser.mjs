@@ -98,7 +98,10 @@ try {
   await page.getByText("已内嵌", { exact: true }).first().waitFor();
   await ready();
   await capture("runtime-texture");
+  const settings = page.getByRole("button", { name: "视口设置" });
+  await settings.click();
   await page.getByRole("button", { name: "切换投影模式" }).click();
+  await settings.click();
   await ready();
   await page.getByRole("button", { name: "顶视图 (+Y)" }).click();
   await ready();

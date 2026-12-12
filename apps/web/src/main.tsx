@@ -1,3 +1,4 @@
+import { profileRaster, type PassTiming } from "./gpu-profile";
 import { fetchLinkedGLB } from "./linked-model";
 import { tr, useLanguage, setLanguage } from "./language";
 import { previewWorldMatrices } from "../../../packages/editor-core/src/scene-preview";
@@ -161,11 +162,16 @@ type Renderer = {
   setAnimationState: (id: string, state: Partial<Playback>) => void;
   updateAnimations: (delta: number) => void;
   drawFrame: () => Promise<unknown>;
+  getShadows: () => { samples: number; halfResolution: boolean };
+  getRasterPassTiming: () => PassTiming | null;
   setContinuousRendering: (enabled: boolean) => void;
   setAntiAliasing: (settings: { method: "smaa" }) => void;
   getRasterCapabilities: () => { deferred: boolean };
   getViewportGrid: () => { enabled: boolean };
-  setViewportGrid: (settings: { enabled: boolean; elevation: number; minorSpacing: number; majorSpacing: number }) => void;
+  setViewportGrid: (settings: {
+    enabled: boolean; elevation: number; minorSpacing: number; majorSpacing: number;
+    lineWidth: number; minorColor: number[]; majorColor: number[];
+  }) => void;
   setRenderScale?: (scale: number) => void;
   enableOrbitControls: () => void;
   dispose: () => void;
@@ -197,6 +203,7 @@ type Renderer = {
   };
   setRayTracing: (settings: any) => void;
   getRayTracing: () => any;
+  getAccumulatedSamples: () => number;
   setLighting: (mode: "pbr" | "unlit") => void;
   setShadows: (settings: {
     enabled?: boolean;
@@ -319,6 +326,8 @@ type SaveWindow = Window & {
         }>;
       };
 
+const gpuProfileEnabled = new URLSearchParams(window.location.search).has("gpu-profile");
+
 function App() {
   const language = useLanguage();
   useEffect(() => { document.documentElement.lang = language === "zh" ? "zh-CN" : "en"; }, [language]);
@@ -366,28 +375,60 @@ function App() {
       exposure: 1,
     });
   const busy = renderingBusy || projectBusy;
+  const profiling = useRef(false);
+  const [profileRunning, setProfileRunning] = useState(false);
+  const [profileResults, setProfileResults] = useState<string[]>([]);
+  async function runRasterProfile() {
+    const raw = renderer.current;
+    if (!raw || profiling.current || busy || cameraFocus.current ||
+        renderMode !== "raster" || mainPreview || runtime.current || playingAnimations.current.size) return;
+    profiling.current = true;
+    setProfileRunning(true);
+    setProfileResults([]);
+    const report = (line: string) => setProfileResults(lines => [...lines, line]);
+    try {
+      restoreMotionShadows();
+      await profileRaster(raw, cameraLatest.current, report);
+    } catch (error) {
+      report(String(error));
+    } finally {
+      profiling.current = false;
+      frameStats.current.last = 0;
+      frameStats.current.average = 0;
+      setProfileRunning(false);
+      requestViewportFrame();
+    }
+  }
   const performanceLabel = useRef<HTMLOutputElement>(null);
-  const frameStats = useRef({ last: 0, average: 0, displayed: 0 });
+  const frameStats = useRef({ last: 0, average: 0, idleTimer: 0 });
+  useEffect(() => () => window.clearTimeout(frameStats.current.idleTimer), []);
+  const viewportDirty = useRef(true);
+  const wakeViewport = useRef<() => void>(() => {});
+  function requestViewportFrame() {
+    viewportDirty.current = true;
+    wakeViewport.current();
+  }
 
-  function recordViewportFrame() {
-    if (!alive.current) return;
+  function recordViewportFrame(cost: number) {
+    if (!alive.current || profiling.current || document.hidden) return;
     const stats = frameStats.current;
     const now = performance.now();
-    const previous = stats.last;
-    const interval = now - previous;
+    const interval = now - stats.last;
+    stats.average = stats.last && interval < 500
+      ? (stats.average ? stats.average * 0.85 + interval * 0.15 : interval)
+      : 0;
     stats.last = now;
-    if (!previous || interval <= 0) return;
-    if (document.hidden) {
+    window.clearTimeout(stats.idleTimer);
+    stats.idleTimer = window.setTimeout(() => {
       stats.last = 0;
       stats.average = 0;
-      return;
+      if (performanceLabel.current)
+        performanceLabel.current.textContent = `${cost.toFixed(1)} ms`;
+    }, 350);
+    if (performanceLabel.current) {
+      const fps = stats.average ? `${Math.round(1000 / stats.average)} FPS · ` : "";
+      performanceLabel.current.textContent = fps + `${cost.toFixed(1)} ms`;
     }
-    stats.average = stats.average
-      ? stats.average * 0.85 + interval * 0.15
-      : interval;
-    if (now - stats.displayed < 250 || !performanceLabel.current) return;
-    stats.displayed = now;
-    performanceLabel.current.textContent = `${Math.round(1000 / stats.average)} FPS · ${stats.average.toFixed(1)} ms`;
   }
   const environmentCache = useRef<{ bytes?: Uint8Array; url?: string }>({});
   const documentIO = useRef(false);
@@ -421,6 +462,40 @@ function App() {
   const pendingFocus = useRef<string | null>(null),
     cameraLatest = useRef(camera);
   const cameraFocus = useRef<{from: Camera; to: Camera; started: number} | null>(null);
+  const shadowMotion = useRef<{
+    renderer: Renderer;
+    halfResolution: boolean;
+    timer: number;
+  } | null>(null);
+  function restoreMotionShadows() {
+    const motion = shadowMotion.current;
+    if (!motion) return;
+    shadowMotion.current = null;
+    window.clearTimeout(motion.timer);
+    if (renderer.current === motion.renderer) {
+      motion.renderer.setShadows({ samples: 2, halfResolution: motion.halfResolution });
+      requestViewportFrame();
+    }
+  }
+  function noteViewportMotion() {
+    const raw = renderer.current;
+    if (!raw || raw.getRenderMode() !== "raster" || profiling.current) return;
+    if (!shadowMotion.current) {
+      const { halfResolution } = raw.getShadows();
+      raw.setShadows({ samples: 1, halfResolution: false });
+      shadowMotion.current = { renderer: raw, halfResolution, timer: 0 };
+    }
+    window.clearTimeout(shadowMotion.current.timer);
+    shadowMotion.current.timer = window.setTimeout(restoreMotionShadows, 220);
+  }
+  useEffect(() => {
+    window.addEventListener("blur", restoreMotionShadows);
+    return () => {
+      window.removeEventListener("blur", restoreMotionShadows);
+      if (shadowMotion.current) window.clearTimeout(shadowMotion.current.timer);
+      shadowMotion.current = null;
+    };
+  }, []);
   const preparedOutlineAssets = useRef("");
   const renderedAssets = useRef("");
   cameraLatest.current = camera;
@@ -428,7 +503,8 @@ function App() {
     projectInput = useRef<HTMLInputElement>(null);
   const scene = history.scene,
     node = scene.nodes.find((n) => n.id === selection),
-    dirty = JSON.stringify(scene) !== saved.current,
+    sceneKey = JSON.stringify(scene),
+    dirty = sceneKey !== saved.current,
     modelDescendants = node ? subtreeIds(scene, [node.id]) : new Set<string>();
   const inspectedAsset = node?.assetId ? scene.assets[node.assetId] : undefined;
   const inspectedBytes = inspectedAsset ? assets.current[inspectedAsset.path] : undefined;
@@ -451,7 +527,7 @@ function App() {
     activeSceneLight = scene.nodes.find((n) => n.light);
   const runtime = useRef<{ snapshot: Scene; time: number } | null>(null);
   const restorePreview = useRef(false);
-  const submitPreview = useRef<((worlds?: Map<string, number[]>) => Promise<unknown>) | null>(null);
+  const submitPreview = useRef<((worlds?: Map<string, number[]>, hideGround?: boolean) => Promise<unknown>) | null>(null);
   const [scenePlaying, setScenePlaying] = useState(false);
   const hasBehavior = scene.nodes.some(n => n.previewBehavior);
 
@@ -459,6 +535,7 @@ function App() {
     runtime.current = null;
     restorePreview.current = true;
     setScenePlaying(false);
+    requestViewportFrame();
   }
 
   function toggleScenePreview() {
@@ -466,6 +543,7 @@ function App() {
     if (busy || history.isPreviewing || !submitPreview.current || !hasBehavior) return;
     runtime.current = { snapshot: history.scene, time: 0 };
     setScenePlaying(true);
+    requestViewportFrame();
   }
 
   function behaviorControls() {
@@ -501,9 +579,22 @@ function App() {
     if (busy) return;
     let frame = 0,
       previous: number | undefined,
-      stopped = false;
+      stopped = false,
+      drawing = false;
     let lastPlaybackRefresh = 0;
+    let hybridFrames = 0;
+    const schedule = () => {
+      if (!frame && !drawing && !stopped && !document.hidden)
+        frame = requestAnimationFrame(tick);
+    };
     const tick = async (now: number) => {
+      frame = 0;
+      if (stopped || document.hidden || profiling.current) return;
+      // Transform previews submit their own frame. Resume accumulation on release.
+      if (history.isPreviewing && renderer.current?.getRenderMode() === "ray-tracing") return;
+      drawing = true;
+      const invalidated = viewportDirty.current;
+      viewportDirty.current = false;
       const raw = renderer.current;
       if (raw) {
         const hadPlayback = playingAnimations.current.size > 0;
@@ -527,11 +618,7 @@ function App() {
             await submitPreview.current(previewWorldMatrices(session.snapshot, session.time));
           }
           if (playingAnimations.current.size) {
-            raw.updateAnimations(
-              previous === undefined
-                ? 0
-                : Math.min(0.1, (now - previous) / 1000),
-            );
+            raw.updateAnimations(delta);
           }
           const focus = cameraFocus.current;
           if (focus) {
@@ -550,7 +637,18 @@ function App() {
             setCamera(next);
             if (elapsed === 1) cameraFocus.current = null;
           }
-          await raw.drawFrame();
+          const mode = raw.getRenderMode();
+          const active = !!(session || focus || hadPlayback);
+          if (mode === "hybrid" && (invalidated || active)) hybridFrames = 8;
+          if (invalidated || active || hybridFrames > 0 ||
+              (mode === "ray-tracing" && raw.getAccumulatedSamples() < 64)) {
+            const result = await raw.drawFrame();
+            if (hybridFrames > 0) hybridFrames = result === "rendered" ? hybridFrames - 1 : 0;
+            if (result !== "rendered" && !active && !viewportDirty.current) {
+              drawing = false;
+              return;
+            }
+          }
           if (
             !stopped &&
             hadPlayback &&
@@ -563,26 +661,38 @@ function App() {
         } catch (error) {
           if (!stopped) setStatus(String(error));
           playingAnimations.current.clear();
-          if (runtime.current) {
-            stopScenePreview();
-            if (!stopped) frame = requestAnimationFrame(tick);
-          }
+          cameraFocus.current = null;
+          drawing = false;
+          if (runtime.current) stopScenePreview();
           return;
         }
       }
-      previous = now;
-      if (!stopped) frame = requestAnimationFrame(tick);
+      drawing = false;
+      if (stopped) return;
+      if (viewportDirty.current || restorePreview.current || runtime.current ||
+          playingAnimations.current.size || cameraFocus.current || hybridFrames > 0 ||
+          (raw?.getRenderMode() === "ray-tracing" && raw.getAccumulatedSamples() < 64)) {
+        previous = now;
+        schedule();
+      } else {
+        previous = undefined;
+      }
     };
-    const resetFrameStats = () => {
+    const onVisibility = () => {
+      previous = undefined;
       frameStats.current.last = 0;
       frameStats.current.average = 0;
+      if (!document.hidden) requestViewportFrame();
     };
-    document.addEventListener("visibilitychange", resetFrameStats);
-    frame = requestAnimationFrame(tick);
+    wakeViewport.current = schedule;
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("resize", requestViewportFrame);
+    requestViewportFrame();
     return () => {
-      document.removeEventListener("visibilitychange", resetFrameStats);
-      resetFrameStats();
       stopped = true;
+      wakeViewport.current = () => {};
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("resize", requestViewportFrame);
       cancelAnimationFrame(frame);
     };
   }, [busy, renderMode]);
@@ -606,7 +716,7 @@ function App() {
           playingAnimations.current.add(id);
         else playingAnimations.current.delete(id);
         refreshPlayback((value) => value + 1);
-        void raw.drawFrame().catch((error) => setStatus(String(error)));
+        requestViewportFrame();
       } catch (error) {
         setStatus(String(error));
       }
@@ -670,8 +780,7 @@ function App() {
       renderer.current?.setCamera(value);
       cameraLatest.current = value;
       setCamera(value);
-      if (renderer.current)
-        void renderer.current.drawFrame().catch((e) => setStatus(String(e)));
+      requestViewportFrame();
     } catch (e) {
       setStatus(String(e));
     }
@@ -683,6 +792,7 @@ function App() {
       changeCamera(to);
     } else if (from !== to) {
       cameraFocus.current = { from, to, started: performance.now() };
+      requestViewportFrame();
     }
   };
   const rasterBeforeHybrid = useRef<RasterPipeline | null>(null);
@@ -710,23 +820,36 @@ function App() {
     setRenderMode(mode);
   }
   function changeRenderMode(mode: RenderMode) {
-    try {
+    renderQueue.current = renderQueue.current.catch(() => {}).then(async () => {
       const raw = renderer.current;
-      if (!raw) return;
-      if (mode === "ray-tracing") {
-        const caps = raw.getCapabilities();
-        if (!caps.rayTracing) throw Error(caps.reason);
-        raw.setRayTracing({
-          ...raw.getRayTracing(),
-          maxBounces: 3,
-          resolutionScale: 0.5,
-          denoise: true,
-        });
+      if (!raw || raw.getRenderMode() === mode) return;
+      setBusy(true);
+      try {
+        if (mode === "ray-tracing") {
+          // The editor ground is blended. Remove it before probing ray capabilities.
+          await submitPreview.current?.(undefined, true);
+          const caps = raw.getCapabilities();
+          if (!caps.rayTracing) throw Error(caps.reason);
+          raw.setRayTracing({
+            ...raw.getRayTracing(),
+            maxBounces: 3,
+            resolutionScale: 0.5,
+            denoise: true,
+          });
+        }
+        restoreMotionShadows();
+        const wasRayTracing = raw.getRenderMode() === "ray-tracing";
+        applyRenderMode(raw, mode);
+        if (wasRayTracing) await submitPreview.current?.();
+        await raw.drawFrame();
+      } catch (e) {
+        if (mode === "ray-tracing" && raw.getRenderMode() !== mode)
+          await submitPreview.current?.().catch(() => {});
+        setStatus(String(e));
+      } finally {
+        setBusy(false);
       }
-      applyRenderMode(raw, mode);
-    } catch (e) {
-      setStatus(String(e));
-    }
+    });
   }
   function changeIntegrator(value: string) {
     try {
@@ -734,7 +857,7 @@ function App() {
       if (!raw) return;
       raw.setRayTracing({ ...raw.getRayTracing(), integrator: value });
       setIntegrator(value);
-      void raw.drawFrame().catch((e) => setStatus(String(e)));
+      requestViewportFrame();
     } catch (e) {
       setStatus(String(e));
     }
@@ -759,21 +882,19 @@ function App() {
       renderer.current?.setShadows({
         enabled: true,
         softness: 1,
-        samples: 2,
       });
       setLight(value);
-      if (renderer.current)
-        void renderer.current.drawFrame().catch((e) => setStatus(String(e)));
+      requestViewportFrame();
     } catch (e) {
       setStatus(String(e));
     }
   }
   function changeShadowResolution(halfResolution: boolean) {
     try {
-      renderer.current?.setShadows({ halfResolution });
+      if (shadowMotion.current) shadowMotion.current.halfResolution = halfResolution;
+      else renderer.current?.setShadows({ halfResolution });
       setHalfShadows(halfResolution);
-      if (renderer.current)
-        void renderer.current.drawFrame().catch((e) => setStatus(String(e)));
+      requestViewportFrame();
     } catch (e) {
       setStatus(String(e));
     }
@@ -782,8 +903,7 @@ function App() {
     try {
       renderer.current?.setLighting(value ? "pbr" : "unlit");
       setLit(value);
-      if (renderer.current)
-        void renderer.current.drawFrame().catch((e) => setStatus(String(e)));
+      requestViewportFrame();
     } catch (e) {
       setStatus(String(e));
     }
@@ -821,7 +941,64 @@ function App() {
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, []);
-  const sceneKey = JSON.stringify(scene);
+  // Only transforms of mesh-only subtrees can reuse the last submitted scene.
+  const transformPreview = useRef<{
+    pending?: Parameters<typeof applySelectionEdits>[1];
+    drawing: boolean;
+    lastRefresh: number;
+  } | null>(null);
+  const quickPreview = history.isPreviewing && !!transformPreview.current;
+  const syncKey = quickPreview ? null : sceneKey;
+
+  function beginTransform() {
+    const affected = subtreeIds(scene, selections);
+    const canReuse = submitPreview.current && !mainPreview && !runtime.current &&
+      !playingAnimations.current.size && !profiling.current &&
+      !scene.nodes.some(n => affected.has(n.id) && (n.light || n.camera));
+    transformPreview.current = canReuse
+      ? { drawing: false, lastRefresh: performance.now() }
+      : null;
+    history.beginPreview();
+    refresh();
+  }
+
+  function previewTransform(edits: Parameters<typeof applySelectionEdits>[1]) {
+    const preview = transformPreview.current;
+    if (!preview) {
+      history.preview(draft => applySelectionEdits(draft, edits));
+      refresh();
+      return;
+    }
+    // Keep only the newest pointer position while the GPU finishes a frame.
+    preview.pending = edits;
+    if (preview.drawing) return;
+    preview.drawing = true;
+    renderQueue.current = renderQueue.current.then(async () => {
+      while (alive.current && preview === transformPreview.current &&
+             history.isPreviewing && preview.pending && submitPreview.current && renderer.current) {
+        // Drag edits are absolute relative to the initial pose. Validate only
+        // the newest edit when a frame is available, including its descendants.
+        const latest = preview.pending;
+        preview.pending = undefined;
+        history.preview(draft => applySelectionEdits(draft, latest));
+        await submitPreview.current(worldMatrices(history.scene));
+        if (preview !== transformPreview.current || !history.isPreviewing) break;
+        await renderer.current.drawFrame();
+        const now = performance.now();
+        if (now - preview.lastRefresh >= 80 && preview === transformPreview.current) {
+          preview.lastRefresh = now;
+          React.startTransition(refresh);
+        }
+      }
+    }).catch(error => {
+      if (preview === transformPreview.current) {
+        transformPreview.current = null;
+        history.cancelPreview();
+        setStatus(String(error));
+        refresh();
+      }
+    }).finally(() => { preview.drawing = false; });
+  }
   useEffect(() => {
     let active = true;
     void listRecoveries()
@@ -906,6 +1083,7 @@ function App() {
     if (valid.length !== selections.length) selectMany(valid);
   }, [sceneKey, selection]);
   useEffect(() => {
+    if (syncKey === null) return;
     if (runtime.current) stopScenePreview();
     submitPreview.current = null;
     const snapshot = history.scene,
@@ -926,6 +1104,8 @@ function App() {
             const next: Renderer = createEditorRenderer(
               await sdk.createRenderer({
                 canvas: canvas.current,
+                gpuTiming: new URLSearchParams(location.search).get("gpu-profile") === "shadows"
+                  ? "shadow-diagnostics" : gpuProfileEnabled,
                 shaderDirectory: new URL("sdk/generated/", document.baseURI)
                   .href,
               }),
@@ -939,7 +1119,11 @@ function App() {
             next.setContinuousRendering(false);
             next.setAntiAliasing({ method: "smaa" });
             if (next.getRasterCapabilities().deferred)
-              next.setViewportGrid({ enabled: true, elevation: -0.012, minorSpacing: 1, majorSpacing: 5 });
+              next.setViewportGrid({
+                enabled: true, elevation: -0.012, minorSpacing: 1, majorSpacing: 5,
+                lineWidth: 1.3, minorColor: [0.11, 0.12, 0.14, 0.5],
+                majorColor: [0.065, 0.075, 0.095, 0.78],
+              });
             if (window.matchMedia("(pointer: coarse)").matches)
               next.setRenderScale?.(Math.min(1, 1.5 / (window.devicePixelRatio || 1)));
             next.setClearColor([0.6, 0.6, 0.6, 1]);
@@ -1037,11 +1221,13 @@ function App() {
             ...instances.map((x) => x.id),
             ...unusedResources.map((x) => x.id),
           ]);
+          let groundId: string | undefined;
           for (const helper of helperManifest) {
             if (helper.name === "grid" && renderer.current.getViewportGrid().enabled) continue;
             let id = `__nova_viewport_${helper.name}`;
             while (used.has(id)) id += "_";
             used.add(id);
+            if (helper.name === "ground") groundId = id;
             helperAssets.push({
               id,
               sourceSpace: false,
@@ -1056,11 +1242,16 @@ function App() {
             });
           }
           const raw = renderer.current;
-          const updateScene = () =>
-            raw.setScene(
-              [...definitions, ...helperAssets],
-              [...instances, ...unusedResources, ...helperInstances],
-            );
+          const updateScene = (
+            previewWorlds?: Map<string, number[]>,
+            hideGround = raw.getRenderMode() === "ray-tracing",
+          ) => raw.setScene(
+            [...definitions, ...helperAssets.filter((asset) => !hideGround || asset.id !== groundId)],
+            [...instances.map(instance => ({
+              ...instance,
+              world: previewWorlds?.get(instance.id) ?? instance.world,
+            })), ...unusedResources, ...helperInstances.filter((instance) => !hideGround || instance.id !== groundId)],
+          );
           try {
             await updateScene();
           } catch (error) {
@@ -1072,13 +1263,7 @@ function App() {
             applyRenderMode(raw, "raster");
             await updateScene();
           }
-          submitPreview.current = (previewWorlds) => raw.setScene(
-            [...definitions, ...helperAssets],
-            [...instances.map(instance => ({
-              ...instance,
-              world: previewWorlds?.get(instance.id) ?? instance.world,
-            })), ...unusedResources, ...helperInstances],
-          );
+          submitPreview.current = updateScene;
           const world = snapshot.world ?? defaultWorld();
           const envBytes = world.environment.map
             ? bytes[world.environment.map]
@@ -1133,7 +1318,6 @@ function App() {
           renderer.current.setShadows({
             enabled: true,
             softness: 1,
-            samples: 2,
           });
           if (mainPreview) {
             try {
@@ -1204,7 +1388,7 @@ function App() {
           }
         }
       });
-  }, [sceneKey, mainPreview]);
+  }, [syncKey, mainPreview]);
   function applyWorld(world: WorldSettings) {
     const valid = validateWorld(world);
     history.commit((s) => {
@@ -1322,7 +1506,24 @@ function App() {
     }
   }
   useEffect(() => {
-    const value = new URLSearchParams(window.location.search).get("glb");
+    const params = new URLSearchParams(window.location.search);
+    const sender = params.get("shipyard");
+    const opener = window.opener;
+    if (sender && opener && (sender === "https://eric-schecter.github.io" ||
+        /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(sender))) {
+      const receive = (event: MessageEvent) => {
+        if (event.source !== opener || event.origin !== sender || event.data?.type !== "shipyard-model") return;
+        const file = event.data.file;
+        if (!(file instanceof File) || !/^ship-\d+\.gltf$/.test(file.name)) return;
+        window.removeEventListener("message", receive);
+        window.history.replaceState(null, "", window.location.pathname);
+        void importGLB(file);
+      };
+      window.addEventListener("message", receive);
+      opener.postMessage({ type: "nova-editor-ready" }, sender);
+      return () => window.removeEventListener("message", receive);
+    }
+    const value = params.get("glb");
     if (!value) return;
     documentIO.current = true;
     setProjectBusy(true);
@@ -2359,7 +2560,7 @@ function App() {
       <div className="workspace" data-drawer={mobileDrawer ?? undefined}>
         <main
           className="viewport"
-          inert={scenePlaying}
+          inert={scenePlaying || profileRunning}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => {
             e.preventDefault();
@@ -2441,10 +2642,7 @@ function App() {
                   try {
                     renderer.current?.setLighting(lit ? "unlit" : "pbr");
                     setLit(!lit);
-                    if (renderer.current)
-                      void renderer.current
-                        .drawFrame()
-                        .catch((e) => setStatus(String(e)));
+                    requestViewportFrame();
                   } catch (e) {
                     setStatus(String(e));
                   }
@@ -2544,20 +2742,28 @@ function App() {
               else select(id);
             }}
             onCamera={changeCamera}
-            onBegin={() => {
-              history.beginPreview();
-              refresh();
-            }}
-            onPreview={(edits) => {
-              history.preview((s) => applySelectionEdits(s, edits));
-              refresh();
-            }}
+            onMotion={noteViewportMotion}
+            onInvalidate={requestViewportFrame}
+            onBegin={beginTransform}
+            onPreview={previewTransform}
             onFinish={() => {
-              history.finishPreview();
+              const finalEdit = transformPreview.current?.pending;
+              transformPreview.current = null;
+              try {
+                // Pointer-up can arrive while the last draw is still in flight.
+                if (finalEdit) history.preview(draft => applySelectionEdits(draft, finalEdit));
+                history.finishPreview();
+              } catch (error) {
+                history.cancelPreview();
+                setStatus(String(error));
+              }
+              requestViewportFrame();
               refresh();
             }}
             onCancel={() => {
+              transformPreview.current = null;
               history.cancelPreview();
+              requestViewportFrame();
               refresh();
             }}
             onUndo={(redo) => {
@@ -2592,7 +2798,7 @@ function App() {
                 className="viewport-performance"
                 aria-label={tr("Viewport performance", "视口性能")}
                 aria-live="off"
-                title={tr("Frame completion interval, including time between frames.", "编辑器提交的渲染帧完成间隔，毫秒数包含帧间等待")}
+                title={tr("Last rendered frame time, including GPU completion. FPS appears while frames are updating.", "最近一次实际渲染帧耗时，含 GPU 完成等待。仅在连续更新时显示帧率。")}
               >
                 — FPS · — ms
               </output>
@@ -2600,6 +2806,13 @@ function App() {
           </div>
         </main>
         <aside className="sidebar" aria-label={tr("Editor sidebar", "编辑侧栏")} inert={scenePlaying}>
+          {gpuProfileEnabled && (
+            <section aria-label={tr("GPU profiling", "GPU 性能分析")}>
+              <button type="button" disabled={busy || profileRunning || renderMode !== "raster" || mainPreview || scenePlaying}
+                onClick={() => void runRasterProfile()}>{profileRunning ? tr("Profiling…", "测量中…") : tr("Profile raster shadows", "测量光栅阴影")}</button>
+              <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "35vh", overflow: "auto" }}>{profileResults.join("\n")}</pre>
+            </section>
+          )}
           <div className="sidebar-tabs" role="tablist" aria-label={tr("Sidebar tabs", "侧栏分类")}>
             {(["scene", "project", "settings"] as const).map((tab, i) => (
               <button
@@ -2766,6 +2979,7 @@ function App() {
                       pending,
                       sdk.loadMaterialImage,
                     );
+                    if (renderer.current?.getRenderMode() !== "raster") requestViewportFrame();
                   }}
                   onApply={applyAsset}
                   onUnique={uniqueAsset}

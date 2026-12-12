@@ -10,9 +10,18 @@ import {
 } from "./core.mjs";
 import { layout, stateRoot, currentLayoutLock } from "./paths.mjs";
 import { installedFiles, installedFilesForWeb } from "./install.mjs";
-export async function verifyWebDeployment(root, lock) {
+export async function readWebLock(root) {
+  try {
+    return JSON.parse(await readFile(join(root, "nova-web-sdk.lock.json"), "utf8"));
+  } catch (e) {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  }
+}
+export async function verifyWebDeployment(root, lock, web) {
   const files = await installedFilesForWeb(root, layout.webPublic);
-  const expected = Object.fromEntries(
+  if (web === undefined) web = await readWebLock(root);
+  const expected = web?.files ?? Object.fromEntries(
     Object.entries(lock.files)
       .filter(([p]) => p.startsWith(layout.web + "/"))
       .map(([p, h]) => [layout.webPublic + p.slice(layout.web.length), h]),
@@ -22,7 +31,7 @@ export async function verifyWebDeployment(root, lock) {
     JSON.stringify(Object.entries(expected).sort())
   )
     throw Error(
-      "Web SDK deployment differs from locked deps/nova/web; run sdk:sync-web",
+      "Web SDK deployment differs from its lock; run sdk:sync-web",
     );
 }
 export async function verify(root = process.cwd(), { deployment = true } = {}) {

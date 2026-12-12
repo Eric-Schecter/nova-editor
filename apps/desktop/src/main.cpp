@@ -159,6 +159,7 @@ struct Editor
         {
             if (value == render::RenderMode::RayTracing)
             {
+                syncScene(true);
                 auto settings = window->GetRayTracing();
                 const auto lamps = window->GetLights();
                 if (std::any_of(lamps.begin(), lamps.end(), [](const auto& light) {
@@ -2558,10 +2559,12 @@ struct Editor
         ImGui::PopStyleVar();
         ImGui::EndDisabled();
     }
-    void syncScene()
+    bool renderGroundHidden = false;
+    void syncScene(bool hideGroundForRay = false)
     {
+        const bool hideGround = hideGroundForRay || renderMode == render::RenderMode::RayTracing;
         const auto root = assetRoot.empty() ? projectRoot() : assetRoot;
-        if (renderDocument == history.scene && renderRoot == root.string())
+        if (renderDocument == history.scene && renderRoot == root.string() && renderGroundHidden == hideGround)
             return;
         const auto                      worlds = editor::worldMatrices(history.scene);
         std::vector<render::SceneAsset> assets;
@@ -2611,6 +2614,7 @@ struct Editor
         const auto proceduralGrid = window->GetViewportGrid().enabled;
         for (const auto& helper : helpers)
         {
+            if (hideGround && helper["name"] == "ground") continue;
             if (proceduralGrid && helper["name"] == "grid")
                 continue;
             std::string id   = "__nova_viewport_" + helper["name"].get<std::string>();
@@ -2655,6 +2659,7 @@ struct Editor
         previewInstanceCount = userCount;
         renderDocument = history.scene;
         renderRoot     = root.string();
+        renderGroundHidden = hideGround;
         preview        = std::to_string(userCount) + " rendered instances";
     }
     void createResource(const std::string& asset, const editor::Json& transform)
@@ -2893,6 +2898,9 @@ int main(int argc, char** argv)
             grid.enabled = true;
             grid.elevation = -.012f;
             grid.majorSpacing = 5.f;
+            grid.lineWidth = 1.3f;
+            grid.minorColor = {.11f, .12f, .14f, .5f};
+            grid.majorColor = {.065f, .075f, .095f, .78f};
             window.SetViewportGrid(grid);
         }
         window.SetClearColor({.6f, .6f, .6f, 1});

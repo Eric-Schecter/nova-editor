@@ -51,10 +51,10 @@ test("generated helper GLBs load with actual SDK and recover world dimensions af
     ]);
     if (helper.name === "grid") {
       assert.ok(bounds[0][0] < -19.99 && bounds[2][1] > 19.99);
-      assert.ok(Math.abs(bounds[1][0] + 0.004) < 1e-5);
+      assert.ok(Math.abs(bounds[1][0] + 0.013) < 1e-5);
     } else if (helper.name === "ground") {
       assert.ok(bounds[0][0] < -19.99 && bounds[2][1] > 19.99);
-      assert.ok(Math.abs(bounds[1][1] + 0.005) < 1e-5);
+      assert.ok(Math.abs(bounds[1][1] + 0.030) < 1e-5);
     } else {
       const k = Number(helper.name.at(-1)),
         extent = k === 1 ? 3 : 20;

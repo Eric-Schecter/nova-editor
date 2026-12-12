@@ -45,6 +45,9 @@ async function asset(name, color, build, emission = 0.25) {
   );
   const scale = Math.max(...max.map((v, k) => v - min[k])) / 2;
   const center = max.map((v, k) => (v + min[k]) / 2);
+  // Place normalized helpers below the axes, with clearance between grid and ground.
+  if (name === "ground") center[1] = -0.030;
+  if (name === "grid") center[1] = -0.012;
   const bin = Buffer.from(new Float32Array(data).buffer);
   const json = {
     asset: { version: "2.0", generator: "Nova Editor viewport helpers" },
@@ -63,9 +66,10 @@ async function asset(name, color, build, emission = 0.25) {
     ],
     materials: [
       {
-        doubleSided: true,
+        doubleSided: name !== "ground",
+        ...(name === "ground" ? { alphaMode: "BLEND" } : {}),
         pbrMetallicRoughness: {
-          baseColorFactor: [...color, 1],
+          baseColorFactor: [...color, name === "ground" ? 0.5 : 1],
           metallicFactor: 0,
           roughnessFactor: 1,
         },

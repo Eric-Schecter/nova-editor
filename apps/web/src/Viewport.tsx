@@ -68,6 +68,8 @@ type Props = {
   previewing: boolean;
   onSelect: (id: string | null, additive?: boolean) => void;
   onCamera: (camera: Camera) => void;
+  onMotion: () => void;
+  onInvalidate: () => void;
   onBegin: () => void;
   onPreview: (edits: Record<string, Transform>) => void;
   onFinish: () => void;
@@ -160,9 +162,7 @@ export function Viewport(props: Props) {
       )
         cancel();
       setSize({ width: r.width, height: r.height });
-      const p = latest.current;
-      if (p.renderer.current)
-        void p.renderer.current.drawFrame().catch(() => {});
+      latest.current.onInvalidate();
     });
     observer.observe(element);
     const wheel = (e: WheelEvent) => {
@@ -310,7 +310,8 @@ export function Viewport(props: Props) {
   }
   const touchCamera = useRef<Camera | null>(null);
   const down = (e: React.PointerEvent<SVGSVGElement>) => {
-    setHoveredId(null);
+    // Clear hover with the first camera change to avoid queuing an outline-only frame.
+    if (e.button === 0 && !e.altKey && !panTool) setHoveredId(null);
     if (e.pointerType === "touch") {
       if (props.readOnly || props.resourceDrag || !props.ready || drag.current ||
           orbit.current || touchPoints.current.size >= 2) return;
@@ -400,11 +401,14 @@ export function Viewport(props: Props) {
           pitch: Math.max(-90, Math.min(90, camera.pitch + dy * .35)),
         };
       }
+      props.onMotion();
       props.onCamera(touchCamera.current);
       return;
     }
     if (orbit.current?.id === e.pointerId) {
       const o = orbit.current;
+      setHoveredId(null);
+      if (p.x !== o.start.x || p.y !== o.start.y) props.onMotion();
       if (o.pan) {
         props.onCamera(
           panCamera(o.camera, p.x - o.start.x, p.y - o.start.y, size),
@@ -425,6 +429,7 @@ export function Viewport(props: Props) {
       return;
     }
     if (drag.current?.pointerId === e.pointerId) {
+      props.onMotion();
       try {
         props.onPreview(
           selectionEdits(
@@ -486,18 +491,27 @@ export function Viewport(props: Props) {
   const hover = props.readOnly || props.resourceDrag || props.aimLight || panTool
     ? null : hoveredId;
   const { scene, selections, ready, readOnly, renderer, onError } = props;
+  const lastOutlines = useRef<{ renderer: ViewportRenderer; key: string } | null>(null);
   useEffect(() => {
-    if (!renderer.current || (!ready && !readOnly)) return;
+    if (!renderer.current || (!ready && !readOnly)) {
+      lastOutlines.current = null;
+      return;
+    }
     const selected = readOnly ? new Set<string>() : subtreeIds(scene, selections);
     const visible = scene.nodes.filter((node) =>
       node.assetId && (node.id === hover || selected.has(node.id)) &&
       !inheritedFlag(scene, node.id, "hidden"),
     );
     try {
-      renderer.current.setSceneOutlines({
+      const outlines = {
         hoveredId: hover && !selected.has(hover) && visible.some((node) => node.id === hover) ? hover : "",
         selectedIds: visible.filter((node) => selected.has(node.id)).map((node) => node.id),
-      });
+      };
+      const key = JSON.stringify(outlines);
+      if (lastOutlines.current?.renderer === renderer.current && lastOutlines.current.key === key) return;
+      renderer.current.setSceneOutlines(outlines);
+      lastOutlines.current = { renderer: renderer.current, key };
+      latest.current.onInvalidate();
     } catch (error) {
       onError(String(error));
     }

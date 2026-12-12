@@ -1,6 +1,8 @@
 # GitHub Release 配对依赖
 
-默认来源为 `Eric-Schecter/nova-render` 的正式 GitHub Release。原生库/头文件、Web 模块和 shader 必须使用同一版本、同一干净源码提交，不能单独更新其中一端。当前兼容范围为稳定的 **0.8.x、0.9.x 和 0.10.x**。当前锁定 0.10.28，原生窗口由 C++ SDK 内的 SDL3 管理。
+默认来源为 `Eric-Schecter/nova-render` 的正式 GitHub Release。配对的开发依赖由 `nova-sdk.lock.json` 锁定，目前为 0.10.34。Editor 网页版单独锁定到 Nova Web 0.10.50，光追实例共享局部空间 BLAS，路径追踪使用独立计算管线。版本、发布包哈希和部署文件哈希记录在 `nova-web-sdk.lock.json` 中。Web 模块和 shader 来自同一个发布包。
+
+用 `?gpu-profile` 查看正常帧时，用 `?gpu-profile=shadows` 查看延迟光栅的独立阴影测量和半分辨率邻点失配率。各阶段显示完成时间增量，不能当作独占耗时。诊断额外提交 GPU 工作，不用于测 FPS。
 
 ## 安装与锁定
 
@@ -8,10 +10,11 @@
 
 ```sh
 pnpm sdk:install
+pnpm sdk:sync-web
 pnpm sdk:verify
 ```
 
-安装不查询 latest、不自动升级。锁文件包含精确版本、源码提交、目标平台/配置、Release ID、附件 ID、清单地址和 SHA-256、两份包的 SHA-256，以及安装后的文件校验清单。请提交 `nova-sdk.lock.json`，不要提交 `deps/nova/`、`.cache/nova/` 或网页 `public/sdk/` 部署副本。
+`sdk:sync-web` 安装网页锁指定的发布包，`dev:web` 和 `build:web` 也会自动执行这一步。移除网页锁后，下次同步会使用配对包中的 Web SDK。安装不查询 latest、不自动升级。锁文件包含精确版本、源码提交、目标平台/配置、Release ID、附件 ID、清单地址和 SHA-256、两份包的 SHA-256，以及安装后的文件校验清单。请提交 `nova-sdk.lock.json`，不要提交 `deps/nova/`、`.cache/nova/` 或网页 `public/sdk/` 部署副本。
 
 首次迁移旧锁文件或显式选择版本：
 
