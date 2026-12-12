@@ -1,3 +1,9 @@
+function loadSDK() {
+  return import.meta.env.PROD
+    ? import("nova-web-sdk")
+    : import(/* @vite-ignore */ new URL("sdk/src/Nova.js", document.baseURI).href);
+}
+
 import { profileRaster, type PassTiming } from "./gpu-profile";
 import { fetchLinkedGLB } from "./linked-model";
 import { tr, useLanguage, setLanguage } from "./language";
@@ -347,6 +353,7 @@ function App() {
     [preview, setPreview] = useState(tr("Empty scene", "空场景")),
     [renderingBusy, setBusy] = useState(false),
     [sceneLoading, setSceneLoading] = useState(false),
+    [downloadPercent, setDownloadPercent] = useState(0),
     [linkedModelLoading, setLinkedModelLoading] = useState(false),
     [projectBusy, setProjectBusy] = useState(false),
     [resourceDrag, setResourceDrag] = useState<ResourceDrag | null>(null),
@@ -1097,10 +1104,7 @@ function App() {
         setSceneLoading(!renderer.current);
         try {
           if (!renderer.current) {
-            const sdk = await import(
-              /* @vite-ignore */ new URL("sdk/src/Nova.js", document.baseURI)
-                .href
-            );
+            const sdk = await loadSDK();
             const next: Renderer = createEditorRenderer(
               await sdk.createRenderer({
                 canvas: canvas.current,
@@ -1530,7 +1534,7 @@ function App() {
     setLinkedModelLoading(true);
     void (async () => {
       try {
-        const file = await fetchLinkedGLB(value, document.baseURI);
+        const file = await fetchLinkedGLB(value, document.baseURI, setDownloadPercent);
         documentIO.current = false;
         if (alive.current) await importGLB(file);
       } catch (error) {
@@ -2774,7 +2778,9 @@ function App() {
           />
           {(sceneLoading || linkedModelLoading) && (
             <div className="viewport-loading" role="status">
-              <span>{tr("Loading scene…", "正在加载场景…")}</span>
+              <span>{linkedModelLoading && downloadPercent > 0 && downloadPercent < 100
+                ? tr("Downloading model", "正在下载模型") + " " + downloadPercent + "%"
+                : tr("Loading scene…", "正在加载场景…")}</span>
             </div>
           )}
           <div
@@ -2966,12 +2972,7 @@ function App() {
                   disabled={busy || inheritedFlag(scene, node.id, "locked")}
                   onPreviewMaterial={async (value, pending) => {
                     if (!renderer.current || !node.assetId) return;
-                    const sdk = await import(
-                      /* @vite-ignore */ new URL(
-                        "sdk/src/Nova.js",
-                        document.baseURI,
-                      ).href
-                    );
+                    const sdk = await loadSDK();
                     await previewMaterial(
                       renderer.current,
                       node.assetId,
