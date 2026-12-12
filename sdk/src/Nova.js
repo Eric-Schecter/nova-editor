@@ -12,7 +12,7 @@ import {
 export { modelRasterPipelines, gBufferViews } from './RasterPipeline.js'
 import { copyFog, copyShadows } from './Atmosphere.js'
 import { packMaterials, validateMaterial, materialCapabilities } from './MaterialData.js'
-export { loadMaterialImage } from './MaterialData.js'
+export { loadMaterialImage, toonPreset } from './MaterialData.js'
 import {
   cameraBasis,
   copyViewCamera,
@@ -36,7 +36,7 @@ import { validateCamera, emptyModelData } from './ModelData.js'
 // Bind the same orbit interaction to an application-owned viewport or view group.
 export { attachOrbitControls }
 // Browser adapter. Native C++ backends and the web adapter share concepts, not binaries.
-export async function createRenderer({ canvas, shaderDirectory = '/generated/' }) {
+export async function createRenderer({ canvas, shaderDirectory = '/generated/', gpuTiming = false }) {
   if (!navigator.gpu)
     throw Error('WebGPU is unavailable. Use a supported browser over HTTPS or localhost.')
   const adapter = await navigator.gpu.requestAdapter()
@@ -47,13 +47,13 @@ export async function createRenderer({ canvas, shaderDirectory = '/generated/' }
   // Point and line raster expansion can exceed the default WebGPU storage limit.
   for (const limit of ['maxBufferSize', 'maxStorageBufferBindingSize'])
     requiredLimits[limit] = Math.min(adapter.limits[limit], 512 * 1024 * 1024)
-  const device = await adapter.requestDevice({ requiredLimits })
+  const device = await adapter.requestDevice({ requiredLimits, requiredFeatures: gpuTiming && adapter.features.has('timestamp-query') ? ['timestamp-query'] : [] })
   const context = canvas.getContext('webgpu')
   if (!context) {
     device.destroy()
     throw Error('Cannot create a WebGPU canvas context')
   }
-  return new Renderer(canvas, device, context, shaderDirectory)
+  return new Renderer(canvas, device, context, shaderDirectory, gpuTiming)
 }
 class Renderer {
   #canvas
@@ -144,6 +144,13 @@ class Renderer {
     this.#rasterSettings = next
     this.#resetAA()
     this.#parameterPanel?.refresh()
+  }
+  #frameId = 0
+  #timedFrame = null
+  getRasterPassTiming() {
+    if (!this.#timedFrame) return null
+    const timing = this.#aaView?.getPassTiming()
+    return timing ? { ...timing, ...structuredClone(this.#timedFrame) } : null
   }
   getMaterialCapabilities() {
     this.#check()
@@ -281,7 +288,7 @@ class Renderer {
         true)
     )
   }
-  async #drawAA(width, height) {
+  async #drawAA(width, height, onSubmitted, overlap) {
     if (this.#requiresDeferredMaterialPass() && !canUseDeferred(this.#device.limits))
       throw Error('Fabric sheen requires deferred WebGPU support')
     if (!this.#model && this.#rasterSettings.pipeline === 'deferred')
@@ -293,6 +300,11 @@ class Renderer {
           },
           get shadowLightCount() {
             return owner.#lights?.length ?? 1
+          },
+          get profileShadows() {
+            return owner.#shadowDiagnostics && owner.#sceneModel && owner.#renderMode === 'raster' &&
+              owner.#shadowSettings.enabled && owner.#rasterSettings.view === 'final' &&
+              owner.#lighting === 'pbr' && this.raster.pipeline === 'deferred'
           },
           get halfShadows() {
             return owner.#useHalfShadows()
@@ -310,6 +322,9 @@ class Renderer {
           },
           get encoded() {
             return !owner.#model
+          },
+          get solidBackground() {
+            return !(owner.#environment && owner.#environmentSettings.showBackground) && !owner.#hasViewportGrid()
           },
           clear: () =>
             this.#clear.map((v, i) =>
@@ -389,7 +404,14 @@ class Renderer {
       this.#aaView.setAntiAliasing(this.#aaSettings)
       this.#aaView.setPostProcessing(this.#postSettings)
     }
-    await this.#aaView.drawFrame(width, height)
+    const timedFrame = this.#device.features.has('timestamp-query') ? {
+      frameId: this.#frameId,
+      rasterShadows: this.#renderMode === 'raster' && this.#sceneModel
+        ? { ...this.#shadowSettings, halfResolution: this.#useHalfShadows() }
+        : null,
+    } : null
+    await this.#aaView.drawFrame(width, height, onSubmitted, overlap)
+    this.#timedFrame = timedFrame
     this.#aaRemaining = Math.max(0, this.#aaRemaining - 1)
     this.#postRemaining = Math.max(0, this.#postRemaining - 1)
   }
@@ -413,6 +435,7 @@ class Renderer {
   #directionalLight = defaultDirectionalLight()
   #environment
   #sceneData = new SceneData()
+  #sceneGeometry = new WeakMap()
   #sceneModel
   #modelURL
   #environmentURL
@@ -450,7 +473,9 @@ class Renderer {
   #model
   #shaderDirectory
   #camera = { yaw: 0, pitch: 0, distance: 3.6, exposure: 1 }
-  constructor(canvas, device, context, shaderDirectory) {
+  #shadowDiagnostics
+  constructor(canvas, device, context, shaderDirectory, gpuTiming) {
+    this.#shadowDiagnostics = gpuTiming === 'shadow-diagnostics' && device.features.has('timestamp-query')
     this.#shaderDirectory = shaderDirectory
     this.#canvas = canvas
     this.#device = device
@@ -512,9 +537,39 @@ class Renderer {
     this.#sceneOutlines = next
     this.#resetAA()
   }
-  /** Replace static raster instances. Assets: {id,url,sourceSpace?}; instances: {id,assetId,world?}. */
+  updateSceneGeometry(assetId, pose) {
+    if (!pose || ![pose.positions, pose.normals].every(
+      (values) => values instanceof Float32Array ||
+        (Array.isArray(values) && values.every((v) => typeof v === 'number'))
+    )) throw Error('Geometry pose requires position and normal arrays')
+    const snapshot = {
+      positions: Float32Array.from(pose.positions),
+      normals: Float32Array.from(pose.normals),
+    }
+    return this.#enqueue(async () => {
+      this.#check()
+      if (!this.#sceneModel || this.#renderMode !== 'raster')
+        throw Error('Geometry updates require an active raster scene')
+      const next = this.#sceneData.fork()
+      const data = await next.updateGeometry(assetId, snapshot,
+        (first, packed) => this.#model.uploadGeometryPose(first, packed))
+      if (data) this.#model.setInstances(data.instances, data.draws, data.shadowRecords)
+      else this.#model.invalidateGeometryProbes()
+      this.#model.setRaySource(() => next.rayModel())
+      this.#sceneData = next
+      this.#resetAA()
+      this.#continuePathTracing()
+    })
+  }
+  /** Replace static raster instances. Assets: {id,url or geometry,sourceSpace?}; instances: {id,assetId,world?,skinSource?}. */
   setScene(assets, instances) {
-    assets = structuredClone(assets)
+    assets = assets.map((asset) => {
+      if (!asset?.geometry || typeof asset.geometry !== 'object') return structuredClone(asset)
+      const { geometry, ...fields } = asset
+      if (!this.#sceneGeometry.has(geometry))
+        this.#sceneGeometry.set(geometry, structuredClone(geometry))
+      return { ...structuredClone(fields), geometry: this.#sceneGeometry.get(geometry) }
+    })
     instances = structuredClone(instances)
     return this.#enqueue(async () => {
       this.#check()
@@ -777,6 +832,10 @@ class Renderer {
     this.#check()
     if (instanceId !== undefined) return this.#sceneData.animation(instanceId)
     return this.#model?.animationState || { clip: 0, time: 0, speed: 1, playing: true, loop: true }
+  }
+  getSceneJointPoses(instanceId) {
+    this.#check()
+    return this.#sceneData.jointPoses(instanceId)
   }
   setAnimationState(value, state) {
     this.#check()
@@ -1368,14 +1427,16 @@ class Renderer {
     this.#clear = [...color]
     this.#parameterPanel?.refresh()
   }
-  drawFrame() {
+  drawFrame(onSubmitted, { overlap = false } = {}) {
     this.#check()
-    const frame = this.#renderTail.then(() => this.#drawFrame())
+    const frame = this.#renderTail.then(() => this.#drawFrame(onSubmitted, overlap))
     this.#renderTail = frame.catch(() => {})
     return frame
   }
-  async #drawFrame() {
+  async #drawFrame(onSubmitted, overlap) {
     this.#check()
+    this.#frameId++
+    this.#timedFrame = null
     this.#refreshAnimationShadows()
     this.#model?.setRasterSettings(this.#fogSettings, this.#shadowSettings, this.#lights,
       this.#viewportGrid, this.#clear)
@@ -1417,6 +1478,7 @@ class Renderer {
     }
     this.#device.pushErrorScope('validation')
     let failure
+    let fencedByView = false
     try {
       if (
         this.#renderMode !== 'ray-tracing' &&
@@ -1429,9 +1491,10 @@ class Renderer {
           this.#hasViewportGrid() ||
           this.#useHalfShadows() ||
           this.#hasRasterTransparency())
-      )
-        await this.#drawAA(viewport.width, viewport.height)
-      else if (this.#model) {
+      ) {
+        await this.#drawAA(viewport.width, viewport.height, onSubmitted, overlap && !this.#surfaceFrame)
+        fencedByView = true
+      } else if (this.#model) {
         if (this.#renderMode === 'ray-tracing' || this.#aoSettings.enabled)
           await this.#model.drawPath(
             this.getViewCamera(),
@@ -1476,7 +1539,7 @@ class Renderer {
         this.#device.queue.submit([encoder.finish()])
       }
       if (this.#surfaceFrame) this.#surface.present(this.#outputContext, viewport, this.#clear)
-      await this.#device.queue.onSubmittedWorkDone()
+      if (!fencedByView || this.#surfaceFrame) await this.#device.queue.onSubmittedWorkDone()
     } catch (e) {
       failure = e
     }
@@ -1524,3 +1587,4 @@ export {
   rasterPipelines,
   pipelineDebugViews,
 } from './PipelineComparisonView.js'
+export { makeProductShowcaseSettings, productShowcaseAntiAliasing } from './ProductShowcase.js'

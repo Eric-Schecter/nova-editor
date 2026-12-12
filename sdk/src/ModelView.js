@@ -1,3 +1,4 @@
+import { packToonRecords } from './MaterialData.js'
 import { canUseHalfReflections } from './RasterPipeline.js'
 import { modelVertexFloats, modelTriangleFloats } from './ModelVertex.js'
 import { createHybridProbes, probeSceneBounds } from './HybridProbes.js'
@@ -43,6 +44,29 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
   const hasSheen = data.materials?.some((material) => material.sheenColorFactor?.some((value) => value > 0))
   // Keep the inactive sheen lobe out of all lighting shaders, including the ray-hit paths.
   const materialShader = (name) => (hasSheen ? name : name + '-no-sheen')
+  // Material edits create a new model view. Instance transforms and animation
+  // can change without invalidating these vertex ranges.
+  const transparentRanges = new Map()
+  function drawTransparent(pass, firstVertex, vertexCount, firstInstance, instanceCount) {
+    if (data.hasTransmission) {
+      // Transmission is also encoded per vertex on imported models.
+      pass.draw(vertexCount, instanceCount, firstVertex, firstInstance)
+      return
+    }
+    let ranges = transparentRanges.get(firstVertex)
+    if (!ranges) {
+      ranges = []
+      for (let vertex = firstVertex; vertex < firstVertex + vertexCount; vertex += 3) {
+        const slot = data.vertices[vertex * modelVertexFloats + 3] - 1
+        if (data.materials[slot]?.alphaMode !== 'BLEND') continue
+        const previous = ranges.at(-1)
+        if (previous && previous.first + previous.count === vertex) previous.count += 3
+        else ranges.push({ first: vertex, count: 3 })
+      }
+      transparentRanges.set(firstVertex, ranges)
+    }
+    for (const range of ranges) pass.draw(range.count, instanceCount, range.first, firstInstance)
+  }
   let instanceBuffer,
     sceneDraws = null,
     rasterGlobals = 0,
@@ -450,6 +474,7 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
     }
     let viewportGrid, gridBackground
     let outlines = null, outlinedIds = null, outlineMarks = new Map()
+    const toonRecords = packToonRecords(data.materials)
     function writeGlobals() {
       const record = new Float32Array(48)
       record.set(
@@ -479,7 +504,9 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
       record[15] =
         (hybrid?.blueNoiseAO ? 1 : 0) |
         (hybrid?.blueNoiseShadows ? 2 : 0) |
-        (hybrid?.blueNoiseReflections ? 4 : 0)
+        (hybrid?.blueNoiseReflections ? 4 : 0) |
+        (hybrid?.screenSpaceReflections ? 8 : 0) |
+        (hybrid?.separateSpecularOcclusion ? 16 : 0)
       record[16] = hybrid?.halfResolutionShadows && hybrid.view === 'final' ? 1 : 0
       if (viewportGrid?.enabled) {
         record.set(gridBackground.slice(0, 3).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4), 17)
@@ -490,7 +517,7 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
 
       record[9] = hybrid?.reflectionDenoising && hybrid.reflectionHitReprojection ? 1 : 0
       record.set([...rasterFog.color, ['off', 'linear', 'exp2'].indexOf(rasterFog.mode)], 32)
-      record.set([rasterFog.nearDistance, rasterFog.farDistance, rasterFog.density, 0], 36)
+      record.set([rasterFog.nearDistance, rasterFog.farDistance, rasterFog.density, toonRecords.length / 48], 36)
       record.set(
         [
           shadowInstanceCount,
@@ -517,7 +544,7 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
       rasterGlobals = bytes.byteLength / 192
       const size = Math.max(
         192,
-        bytes.byteLength + 192 + shadowRecords.byteLength + encodedLights.byteLength,
+        bytes.byteLength + 192 + shadowRecords.byteLength + encodedLights.byteLength + toonRecords.byteLength,
       )
       if (size > device.limits.maxStorageBufferBindingSize)
         throw Error('Scene shadow resources exceed device storage buffer limit')
@@ -539,6 +566,8 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
           bytes.byteLength + 192 + shadowRecords.byteLength,
           encodedLights,
         )
+      if (toonRecords.byteLength)
+        device.queue.writeBuffer(instanceBuffer, size - toonRecords.byteLength, toonRecords)
       sceneDraws = draws
       writeGlobals()
     }
@@ -639,8 +668,8 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
           require('oit', materialShader('model-oit'), false, 1, false, true, false, false, true)
         if (rasterShadow)
           require(
-            halfShadows ? 'halfShadow' : 'hybridShadow',
-            'model-hybrid-shadow',
+            halfShadows ? 'halfShadow' : hybrid ? 'hybridShadow' : 'shadowReplay',
+            hybrid ? 'model-hybrid-shadow' : 'model-raster-shadow',
             false, 1, false, true, false, false, false, true, false, false, false, halfShadows,
           )
         if (programs.has(-11))
@@ -716,10 +745,9 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         currentScene[35] =
           sceneDraws !== null || singleCaster ? 1 : data.materialRecords?.length ? 2 : 0
         currentScene[75] = rasterGlobals + 1
-        currentScene[66] = halfShadows ? 1 : 0
         currentScene[67] = hybrid ? 1 : 0
         currentScene[71] = hybrid?.shadowSamples || 1
-        currentScene[79] = hybrid?.shadows ? 1 : 0
+        currentScene[79] = halfShadows ? 2 : hybrid?.shadows || passes.some(p => p.shadowReplay) ? 1 : 0
         const denoiseReflections =
           hybrid?.reflections && hybrid.halfResolutionReflections && hybrid.reflectionDenoising
         // Negative frame indices rotate reflection rays without changing AO or shadow sampling.
@@ -856,9 +884,9 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
                 : program === -11
                   ? aaPipelines.compactShadow
                   : program === -7
-                    ? currentScene[66]
+                    ? currentScene[79] === 2
                       ? aaPipelines.halfShadow
-                      : aaPipelines.hybridShadow
+                      : hybrid ? aaPipelines.hybridShadow : aaPipelines.shadowReplay
                     : probeEnabled
                       ? half
                         ? probeDeferredHalf
@@ -897,14 +925,18 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
           )
           if (sceneDraws !== null) {
             for (const draw of sceneDraws) {
+              if (oit && draw.needsOIT === false) continue
               if (outlineGroup) {
                 for (let i = draw.firstInstance; i < draw.firstInstance + draw.instanceCount; ++i)
                   if (outlineMarks.get(i) === outlineGroup) pass.draw(draw.vertexCount, 1, draw.firstVertex, i)
+              } else if (oit && draw.instanceCount) {
+                drawTransparent(pass, draw.firstVertex, draw.vertexCount, draw.firstInstance, draw.instanceCount)
               } else if (draw.instanceCount) {
                 pass.draw(draw.vertexCount, draw.instanceCount, draw.firstVertex, draw.firstInstance)
               }
             }
-          } else pass.draw(data.vertices.length / modelVertexFloats)
+          } else if (oit) drawTransparent(pass, 0, data.vertices.length / modelVertexFloats, 0, 1)
+          else pass.draw(data.vertices.length / modelVertexFloats)
         }
       },
       finishAA() {
@@ -956,6 +988,7 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
         if (disposed) throw Error('Model has been disposed')
         const source = rayProvider ? rayProvider() : data
         if (!source.vertices.length) throw Error('Path tracing requires a loaded model')
+        if (pathView && pathData !== source && pathView.refit(source)) pathData = source
         if (!pathView || pathData !== source) {
           const next = await createPathView(
             device,
@@ -1050,6 +1083,14 @@ export async function createModelView(device, context, url, shaderURL, suppliedD
             else if (id === value.hoveredId) outlineMarks.set(index, 1)
           })
         }
+      },
+      uploadGeometryPose(first, pose) {
+        if (disposed) throw Error('Model has been disposed')
+        device.queue.writeBuffer(vertices, first * Float32Array.BYTES_PER_ELEMENT, pose)
+      },
+      invalidateGeometryProbes() {
+        probeBounds = undefined
+        probes?.invalidate()
       },
       setInstances(bytes, draws, shadowRecords) {
         if (disposed) throw Error('Model has been disposed')

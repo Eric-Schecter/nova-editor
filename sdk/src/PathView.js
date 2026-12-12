@@ -1,3 +1,4 @@
+import { instanceBVH } from './InstanceBVH.js'
 import { lightRecords } from './Lighting.js'
 import { copyAmbientOcclusion } from './AmbientOcclusion.js'
 import { buildLightSampling } from './LightSampling.js'
@@ -94,7 +95,7 @@ export async function createPathView(device, data, shaderDirectory, { linearOutp
     }
   }
   try {
-    const bvh = buildBVH(data.vertices)
+    const bvh = data.parts ? instanceBVH(data.parts) : buildBVH(data.vertices)
     const nodes = buffer(bvh.nodes),
       vertices = buffer(bvh.vertices),
       params = buffer(new Uint8Array(1552))
@@ -177,7 +178,7 @@ export async function createPathView(device, data, shaderDirectory, { linearOutp
         }
       }
     }
-    const lights = buildLightSampling(data, images, bvh.vertices, bvh.originalIds)
+    const lights = buildLightSampling(data, images, bvh.vertices, bvh.originalIds, bvh.localIds)
     lights.words[7] = coatOffset
     metadata[3] = total / 4
     // Distribution offsets are absolute words in the existing material buffer.
@@ -232,10 +233,16 @@ export async function createPathView(device, data, shaderDirectory, { linearOutp
         buffer: { type: binding >= 5 ? 'storage' : 'read-only-storage' },
       })),
     })
-    const compute = await device.createComputePipelineAsync({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [computeLayout] }),
-      compute: { module: await module(kernel.compute), entryPoint: 'CSMain' },
-    })
+    const makePathPipeline = async (code) =>
+      device.createComputePipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [computeLayout] }),
+        compute: { module: await module(code), entryPoint: 'CSMain' },
+      })
+    // Older shader bundles only have the general integrator.
+    const [compute, pathOnly] = await Promise.all([
+      makePathPipeline(kernel.compute),
+      kernel.pathCompute ? makePathPipeline(kernel.pathCompute) : null,
+    ])
     const aoPipelines = []
     for (let i = 0; i < 4; i++)
       aoPipelines.push(
@@ -312,6 +319,25 @@ export async function createPathView(device, data, shaderDirectory, { linearOutp
       samples = 0
     }
     return {
+      refit(next) {
+        if (
+          !bvh.refit ||
+          !next.parts ||
+          data.rayBase !== next.rayBase ||
+          data.parts.length !== next.parts.length ||
+          data.parts.some(
+            (part, i) =>
+              part.assetId !== next.parts[i].assetId ||
+              part.vertices.length !== next.parts[i].vertices.length,
+          )
+        )
+          return false
+        bvh.refit(next.parts)
+        device.queue.writeBuffer(nodes, 0, bvh.nodes, 0, bvh.count * 48)
+        data = next
+        samples = 0
+        return true
+      },
       get samples() {
         return samples
       },
@@ -518,7 +544,8 @@ export async function createPathView(device, data, shaderDirectory, { linearOutp
           }
         }
         const pass = encoder.beginComputePass()
-        pass.setPipeline(useAO ? aoPipelines[2] : compute)
+        const plainPath = (path.integrator ?? 'path') === 'path'
+        pass.setPipeline(useAO ? aoPipelines[2] : plainPath && pathOnly ? pathOnly : compute)
         pass.setBindGroup(0, computeGroup)
         pass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8))
         pass.end()
