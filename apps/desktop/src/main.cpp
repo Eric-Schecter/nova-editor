@@ -36,6 +36,7 @@
 #include <iostream>
 #include <random>
 #include <render/Window.hpp>
+#include <render/GLB.hpp>
 #include <sstream>
 
 static std::string uuid()
@@ -1512,6 +1513,7 @@ struct Editor
                 return editor::assets::readBytes(editor::safeAssetPath(src.parent_path(), path));
             });
         else if (extension == ".stl") bytes = editor::assets::meshToGLB(bytes, true);
+        bytes = render::DecodeGLB(std::move(bytes), editor::assets::maxBytes);
         auto doc = editor::assets::readGLB(bytes);
         const auto id = uuid();
         const auto sceneObjects = editor::assets::prepareGLTFImport(doc, id, uuid);

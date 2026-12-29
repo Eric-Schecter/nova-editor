@@ -1,0 +1,96 @@
+{
+  "version": "0.10.34",
+  "sourceCommit": "d41b8a31ee63feb18c6db6a403cbee15faddc138",
+  "package": {
+    "manifestUrl": "https://github.com/Eric-Schecter/nova-render/releases/download/v0.10.34/manifest.json",
+    "manifestSha256": "0a078564e2b1ecd1f5b6673dc38925c09e791cce5fd4597caefc8a58eb26cfd3",
+    "web": {
+      "file": "nova-render-web-0.10.34.tgz",
+      "sha256": "8c564d3a85277df32f3ef75bbb16039a6ce196ce9dad3a4bcf90476da3cbc906",
+      "packageName": "@nova/render-web"
+    },
+    "nativeTargets": {
+      "ios-arm64": {
+        "file": "nova-render-sdk-0.10.34-ios-arm64-appleclang-release.zip",
+        "sha256": "17c96d1cc62fc580399a2263450fbac655424f8a7efdf331c465323cfd5083cf",
+        "platform": "iOS",
+        "architecture": "arm64",
+        "configuration": "Release",
+        "uiEnabled": false,
+        "features": [
+          "static-scenes",
+          "camera-viewport",
+          "scene-picking",
+          "scene-outlines",
+          "material-slots",
+          "scene-bvh-shadows",
+          "raster-fog",
+          "environment-clear",
+          "scene-lights",
+          "material-alpha",
+          "weighted-oit",
+          "model-deferred",
+          "hybrid-rendering",
+          "scene-animation",
+          "scene-animation-queries",
+          "scene-animation-shadows",
+          "single-animation-shadows"
+        ]
+      },
+      "ios-simulator-arm64": {
+        "file": "nova-render-sdk-0.10.34-ios-simulator-arm64-appleclang-release.zip",
+        "sha256": "b1f55abb701b378ef5c1eb5a571f736c562655c6501c5eb3e74c6c177bc0689d",
+        "platform": "iOS-Simulator",
+        "architecture": "arm64",
+        "configuration": "Release",
+        "uiEnabled": false,
+        "features": [
+          "static-scenes",
+          "camera-viewport",
+          "scene-picking",
+          "scene-outlines",
+          "material-slots",
+          "scene-bvh-shadows",
+          "raster-fog",
+          "environment-clear",
+          "scene-lights",
+          "material-alpha",
+          "weighted-oit",
+          "model-deferred",
+          "hybrid-rendering",
+          "scene-animation",
+          "scene-animation-queries",
+          "scene-animation-shadows",
+          "single-animation-shadows"
+        ]
+      },
+      "android-arm64": {
+        "file": "nova-render-sdk-0.10.34-android-arm64-clang-release.zip",
+        "sha256": "277d872251f98247cee2179e089891af56d8af87dae5314f1b8f52cd4cc5fa44",
+        "platform": "Android",
+        "architecture": "arm64",
+        "configuration": "Release",
+        "uiEnabled": false,
+        "features": [
+          "static-scenes",
+          "camera-viewport",
+          "scene-picking",
+          "scene-outlines",
+          "material-slots",
+          "scene-bvh-shadows",
+          "raster-fog",
+          "environment-clear",
+          "scene-lights",
+          "material-alpha",
+          "weighted-oit",
+          "model-deferred",
+          "hybrid-rendering",
+          "scene-animation",
+          "scene-animation-queries",
+          "scene-animation-shadows",
+          "single-animation-shadows"
+        ]
+      }
+    }
+  }
+}

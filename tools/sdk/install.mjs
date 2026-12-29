@@ -27,13 +27,25 @@ import {
 import { layout, stateRoot, cachePath, currentLayoutLock } from "./paths.mjs";
 import { cachedBytes, resolveRelease } from "./download.mjs";
 import { withInstallLock, replaceInstall } from "./transaction.mjs";
-export async function readLock(root) {
+export async function readLock(root, filename = "nova-sdk.lock.json") {
   try {
-    return JSON.parse(await readFile(join(root, "nova-sdk.lock.json"), "utf8"));
+    return JSON.parse(await readFile(join(root, filename), "utf8"));
   } catch (e) {
     if (e.code === "ENOENT") return null;
     throw e;
   }
+}
+export async function readMobileLock(root, target) {
+  const paired = await readLock(root);
+  if (!paired) throw Error("Missing paired SDK lock");
+  if (Object.hasOwn(paired.package?.nativeTargets ?? {}, target)) return paired;
+  const mobile = await readLock(root, "nova-mobile-sdk.lock.json");
+  if (!mobile?.package?.nativeTargets?.[target])
+    throw Error("No locked mobile SDK for " + target);
+  if (parseReleaseURL(mobile.package.manifestUrl) !== mobile.version ||
+      !isHash(mobile.package.manifestSha256))
+    throw Error("Invalid mobile Release lock");
+  return mobile;
 }
 async function hashFiles(root, relative, files = {}) {
   const path = join(root, relative);

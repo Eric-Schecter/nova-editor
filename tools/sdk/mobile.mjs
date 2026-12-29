@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { assertLockedManifest, sha256, validateManifest } from "./core.mjs";
 import { cachedBytes } from "./download.mjs";
 import { cachePath } from "./paths.mjs";
-import { extract, readLock } from "./install.mjs";
+import { extract, readMobileLock } from "./install.mjs";
 import { withInstallLock } from "./transaction.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -13,7 +13,7 @@ if (!["ios-arm64", "ios-simulator-arm64", "android-arm64"].includes(target))
   throw Error("Usage: node tools/sdk/mobile.mjs <ios-arm64|ios-simulator-arm64|android-arm64> [paired-package-directory]");
 
 await withInstallLock(root, async () => {
-  const lock = await readLock(root);
+  const lock = await readMobileLock(root, target);
   const entry = lock?.package?.nativeTargets?.[target];
   if (!entry) throw Error("The locked release has no SDK for " + target);
   const cache = join(root, cachePath);

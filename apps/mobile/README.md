@@ -34,4 +34,4 @@ adb install -r build/mobile-android/nova-editor-debug.apk
 adb shell am start -n org.nova.editor.mobile/.NovaActivity
 ```
 
-Both platforms use the SDK version and checksums in the root lockfile. The installer also accepts a local paired release directory as its second argument. It verifies the same manifest and package checksums before extracting to `deps/nova/mobile/`.
+The installer and CMake prefer the selected target in `nova-sdk.lock.json`. If the paired release omits it, they use the version pinned in `nova-mobile-sdk.lock.json`. The installer also accepts a local release directory as its second argument. It verifies the selected manifest and package checksums before extracting to `deps/nova/mobile/`.

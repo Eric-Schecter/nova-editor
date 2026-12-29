@@ -22,9 +22,9 @@ export const isHash = (value) =>
   typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 export function version(value) {
   const v = String(value).replace(/^v/, "");
-  if (!/^0\.(?:8|9|10)\.(0|[1-9]\d*)$/.test(v))
+  if (!/^0\.(?:8|9|10|11)\.(0|[1-9]\d*)$/.test(v))
     throw Error(
-      "Specify an exact stable Nova version in 0.8.x, 0.9.x or 0.10.x",
+      "Specify an exact stable Nova version from 0.8.x through 0.11.x",
     );
   return v;
 }
@@ -34,7 +34,7 @@ export function releaseURL(v) {
 export function parseReleaseURL(input) {
   const url = new URL(input),
     match = url.pathname.match(
-      /^\/Eric-Schecter\/nova-render\/releases\/download\/v(0\.(?:8|9|10)\.(?:0|[1-9]\d*))\/manifest\.json$/,
+      /^\/Eric-Schecter\/nova-render\/releases\/download\/v(\d+\.\d+\.\d+)\/manifest\.json$/,
     );
   if (
     url.protocol !== "https:" ||

@@ -1,6 +1,6 @@
 # GitHub Release 配对依赖
 
-默认来源为 `Eric-Schecter/nova-render` 的正式 GitHub Release。配对的开发依赖由 `nova-sdk.lock.json` 锁定，目前为 0.10.34。Editor 网页版单独锁定到 Nova Web 0.10.58，光追实例共享局部空间 BLAS，路径追踪使用独立计算管线。版本、发布包哈希和部署文件哈希记录在 `nova-web-sdk.lock.json` 中。Web 模块和 shader 来自同一个发布包。
+默认来源为 `Eric-Schecter/nova-render` 的正式 GitHub Release。`nova-sdk.lock.json` 将 macOS ARM64 和 Web SDK 配对锁定到 0.11.6。桌面库、Web 模块和 shader 来自同一源码提交。移动端的独立版本见下方平台说明。
 
 用 `?gpu-profile` 查看正常帧时，用 `?gpu-profile=shadows` 查看延迟光栅的独立阴影测量和半分辨率邻点失配率。各阶段显示完成时间增量，不能当作独占耗时。诊断额外提交 GPU 工作，不用于测 FPS。
 
@@ -14,24 +14,23 @@ pnpm sdk:sync-web
 pnpm sdk:verify
 ```
 
-`sdk:sync-web` 安装网页锁指定的发布包，`dev:web` 和 `build:web` 也会自动执行这一步。移除网页锁后，下次同步会使用配对包中的 Web SDK。安装不查询 latest、不自动升级。锁文件包含精确版本、源码提交、目标平台/配置、Release ID、附件 ID、清单地址和 SHA-256、两份包的 SHA-256，以及安装后的文件校验清单。请提交 `nova-sdk.lock.json`，不要提交 `deps/nova/`、`.cache/nova/` 或网页 `public/sdk/` 部署副本。
+`sdk:sync-web` 默认部署配对包中的 Web SDK，`dev:web` 和 `build:web` 也会自动执行这一步。旧的 `nova-web-sdk.lock.json` 会覆盖配对版本，升级到配对版本时请移除。安装不查询 latest、不自动升级。锁文件包含精确版本、源码提交、目标平台/配置、Release ID、附件 ID、清单地址和 SHA-256、两份包的 SHA-256，以及安装后的文件校验清单。请提交锁文件，不要提交 `deps/nova/`、`.cache/nova/` 或网页 `public/sdk/` 部署副本。
 
 首次迁移旧锁文件或显式选择版本：
 
 ```sh
-pnpm sdk:update 0.8.0
+pnpm sdk:update 0.11.6
 ```
 
-也兼容 `sdk:install 0.8.0` 或正式的版本化 `manifest.json` URL 来建立首次锁；已有新格式锁时，`sdk:install <不同版本>` 会要求使用 `sdk:update`。本地配对 manifest 安装仍用于离线开发联调，会明确记录为 `local-package`，不能冒充 Release 安装。经 `sdk:update` 可把本地开发配对包切换到同版本的正式 Release；正式 Release 一旦锁定，仍拒绝同版本内容或来源变更。
+也兼容 `sdk:install 0.11.6` 或正式的版本化 `manifest.json` URL 来建立首次锁；已有新格式锁时，`sdk:install <不同版本>` 会要求使用 `sdk:update`。本地配对 manifest 安装仍用于离线开发联调，会明确记录为 `local-package`，不能冒充 Release 安装。经 `sdk:update` 可把本地开发配对包切换到同版本的正式 Release；正式 Release 一旦锁定，仍拒绝同版本内容或来源变更。
 
 ## 检查与更新
 
 ```sh
 pnpm sdk:update --check
-pnpm sdk:update 0.2.1
 ```
 
-`--check` 仅报告 API 兼容范围内最新的已发布候选，不安装、不修改锁文件，也不代表候选已经提供本机平台包。第二条是将来版本发布后的命令示例，当前不保证 0.2.1 已存在。更新必须指定精确版本，不接受 latest、版本区间或预发布版本。
+`--check` 仅报告 0.8.x 至 0.11.x 范围内最新的正式配对候选，不安装、不修改锁文件，也不代表候选已经提供本机平台包。更新必须指定精确版本，不接受 latest、版本区间或预发布版本。
 
 更新先下载并验证清单、全部必需功能、原生平台/架构/Release/UI 配置、Web 包名、两份包的哈希、包内版本/提交及 shader 清单。只有全部通过后才更换安装。已锁定版本若被删除重建、替换清单或重新上传不同内容，会拒绝；不能通过重复执行同版本更新来忽略锁定哈希。
 
@@ -53,15 +52,15 @@ pnpm sdk:install --offline
 
 ## 平台与其他依赖
 
-0.10.28 发布配对的 macOS ARM64、iOS 真机 ARM64、iOS Simulator ARM64 和 Android ARM64 原生 SDK。默认根据本机 OS 和架构选择桌面包。移动端交叉构建请显式指定目标：
+默认根据本机 OS 和架构选择桌面包。移动端单独安装到 `deps/nova/mobile/`，不替换桌面和网页依赖。按目标运行相应命令。
 
 ```sh
-NOVA_SDK_TARGET=ios-arm64 pnpm sdk:update 0.10.28
-NOVA_SDK_TARGET=ios-arm64 pnpm sdk:verify
-NOVA_SDK_TARGET=ios-arm64 pnpm sdk:install --offline
+node tools/sdk/mobile.mjs ios-arm64
+node tools/sdk/mobile.mjs ios-simulator-arm64
+node tools/sdk/mobile.mjs android-arm64
 ```
 
-可选移动目标为 `ios-arm64`、`ios-simulator-arm64` 和 `android-arm64`。每个检出目录安装一份原生包和一个配对锁。并行构建不同目标时，请使用独立检出目录。恢复与验证时应指定锁里的同一目标。切换目标用 `sdk:update`，原版本清单和 Web 包的校验仍然有效。移动包的桌面 ImGui UI 和独立路径追踪未启用。安装器只准备 SDK，编辑器原生移动应用需要自己的窗口和交互适配。
+移动安装器与 `apps/mobile` 的 CMake 优先使用 `nova-sdk.lock.json` 中的对应移动目标。仅当该目标缺失时才读取 `nova-mobile-sdk.lock.json`，当前独立锁沿用 0.10.34 的 iOS 真机、iOS 模拟器和 Android ARM64 包。安装器校验所选版本的清单、源码提交和归档 SHA-256，校验失败时停止，不切换版本。移动包未启用桌面 ImGui UI 和独立路径追踪。
 
 SDK 缓存是可删除重建的渲染依赖。编辑器自己的 nlohmann/json 3.12.0 头文件及 MIT 许可位于 `third_party/nlohmann-json/`，不依赖 `.sdk/support` 或相邻 nova-v2/vcpkg 工作区；模型和环境贴图仍由编辑器项目管理。
 

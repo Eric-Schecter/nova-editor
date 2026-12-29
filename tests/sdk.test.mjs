@@ -37,6 +37,7 @@ import {
 } from "../tools/sdk/transaction.mjs";
 import {
   installPair,
+  readMobileLock,
   restoreLocked,
   updateRelease,
 } from "../tools/sdk/install.mjs";
@@ -183,6 +184,13 @@ test("SDK contract rejects incompatible versions, platforms, missing features an
   next.version = "0.10.0";
   validateManifest(next);
   assert.equal(parseReleaseURL(releaseURL("0.10.0")), "0.10.0");
+  next.version = "0.11.6";
+  validateManifest(next);
+  assert.equal(parseReleaseURL(releaseURL("0.11.6")), "0.11.6");
+  for (const invalid of ["0.11.01", "0.11.6-rc", "0.12.0"]) {
+    assert.throws(() => releaseURL(invalid));
+    assert.throws(() => parseReleaseURL(releaseURL("0.11.6").replace("0.11.6", invalid)));
+  }
   next.features = next.features.filter((feature) => feature !== "hybrid-rendering");
   assert.throws(() => validateManifest(next));
   const m = makeManifest();
@@ -212,6 +220,37 @@ test("SDK contract rejects incompatible versions, platforms, missing features an
   assertLockedManifest(lock, bytes, m);
   assert.throws(() => assertLockedManifest(lock, Buffer.from("{}"), m));
 });
+test("mobile SDK uses the paired target first and otherwise an exact independent pin", () =>
+  temporary(async (root) => {
+    const paired = {
+      version: "0.11.6",
+      package: { nativeTargets: { "ios-arm64": { file: "new-ios.zip" } } },
+    };
+    const mobile = {
+      version: "0.10.34",
+      package: {
+        manifestUrl: releaseURL("0.10.34"),
+        manifestSha256: "f".repeat(64),
+        nativeTargets: {
+          "ios-arm64": { file: "old-ios.zip" },
+          "ios-simulator-arm64": { file: "old-sim.zip" },
+          "android-arm64": { file: "old-android.zip" },
+        },
+      },
+    };
+    await put(root, "nova-sdk.lock.json", JSON.stringify(paired));
+    await assert.rejects(readMobileLock(root, "android-arm64"), /No locked/);
+    await put(root, "nova-mobile-sdk.lock.json", JSON.stringify(mobile));
+    assert.deepEqual(await readMobileLock(root, "ios-arm64"), paired);
+    for (const target of ["ios-simulator-arm64", "android-arm64"])
+      assert.deepEqual(await readMobileLock(root, target), mobile);
+    delete paired.package.nativeTargets;
+    await put(root, "nova-sdk.lock.json", JSON.stringify(paired));
+    assert.deepEqual(await readMobileLock(root, "ios-arm64"), mobile);
+    mobile.package.manifestUrl = releaseURL("0.10.33");
+    await put(root, "nova-mobile-sdk.lock.json", JSON.stringify(mobile));
+    await assert.rejects(readMobileLock(root, "ios-arm64"), /Invalid mobile/);
+  }));
 test("SDK cache is hash-addressed, supports offline reuse, and rejects corruption and failed downloads", () =>
   temporary(async (root) => {
     const data = Buffer.from("archive"),
@@ -275,11 +314,13 @@ test("Release discovery verifies manifest/asset digests and checking never insta
               { ...data, tag_name: "v0.10.9" },
               { ...data, tag_name: "v0.10.27" },
               { ...data, tag_name: "v0.11.0" },
+              { ...data, tag_name: "v0.11.6" },
+              { ...data, tag_name: "v0.12.0" },
               { ...data, tag_name: "v0.8.9", prerelease: true },
             ]),
           ),
       });
-    assert.equal(result.latest, "0.10.27");
+    assert.equal(result.latest, "0.11.6");
     assert.deepEqual(await readdir(root), before);
   }));
 test("SDK archive guard rejects traversal and symlinks before extracting", () => {

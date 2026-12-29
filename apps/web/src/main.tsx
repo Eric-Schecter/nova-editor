@@ -1483,6 +1483,15 @@ function App() {
           : meshToGLB(raw, extension as "stl");
       }
       if (documentIO.current) return;
+      documentIO.current = true;
+      setProjectBusy(true);
+      try {
+        const sdk = await loadSDK();
+        bytes = await sdk.decodeGLB(bytes, { maxBytes: 128 * 1024 * 1024 });
+      } finally {
+        documentIO.current = false;
+        setProjectBusy(false);
+      }
       const doc = readGLB(bytes);
       const id = crypto.randomUUID();
       const sceneObjects = prepareGLTFImport(doc, id, () => crypto.randomUUID());
