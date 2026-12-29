@@ -121,6 +121,25 @@ namespace editor::theme
         if (bold && !language::chinese)
             ImGui::PopFont();
     }
+    // ImGui centers the arrow in a square sized by frame height. With our 14 px
+    // font, 7 px vertical padding leaves 8 px to the right even including AA.
+    inline constexpr float comboPaddingY = 7.f;
+
+    template <class... Args>
+    inline bool combo(const char* label, int* current, Args... options)
+    {
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, comboPaddingY);
+        const bool changed = ImGui::Combo(label, current, options...);
+        ImGui::PopStyleVar();
+        return changed;
+    }
+    inline bool beginCombo(const char* label, const char* preview, ImGuiComboFlags flags = 0)
+    {
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, comboPaddingY);
+        const bool open = ImGui::BeginCombo(label, preview, flags);
+        ImGui::PopStyleVar();
+        return open;
+    }
     inline bool tool(const char* label, bool active)
     {
         if (active)

@@ -16,7 +16,6 @@ import {
 import {
   glbToMesh,
   meshToGLB,
-  type MeshFormat,
 } from "../../../packages/asset-system/mesh-formats";
 import { zipSync } from "fflate";
 import {
@@ -31,6 +30,7 @@ import {
   previewMaterial,
 } from "../../../packages/render-contract/bridge";
 import { WorldPanel } from "./WorldPanel";
+import { ModelExportDialog, type ExportFormat, type ModelExportSource } from "./ModelExportDialog";
 import {
   defaultWorld,
   validateWorld,
@@ -1707,11 +1707,21 @@ function App() {
   }
 
   const modelImportDialog = useRef<HTMLDialogElement>(null);
-  const modelExportDialog = useRef<HTMLDialogElement>(null);
-  type ExportFormat = "glb" | "gltf" | "fbx" | MeshFormat;
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("glb");
-  const [exportSelected, setExportSelected] = useState(false);
+  const [modelExport, setModelExport] = useState<ModelExportSource | null>(null);
 
+  function openModelExport() {
+    const snapshot = history.scene;
+    const files = { ...assets.current };
+    const selection = [...selections];
+    setModelExport({
+      hasSelection: selection.length > 0,
+      build: selectedOnly => exportGLB(snapshot, path => {
+        const bytes = files[path];
+        if (!bytes) throw Error(tr("Missing resource: ", "缺少资源：") + path);
+        return bytes;
+      }, selectedOnly ? selection : undefined),
+    });
+  }
   function downloadModel(bytes: Uint8Array, name: string) {
     const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
     const link = document.createElement("a");
@@ -1723,15 +1733,14 @@ function App() {
 
   async function downloadGLB(
     selectedOnly: boolean,
-    format: ExportFormat = "glb",
+    format: ExportFormat,
+    prepared?: Uint8Array,
   ) {
+    if (!modelExport) return;
     if (history.isPreviewing || documentIO.current) {
       setStatus(tr("Finish the current operation before exporting", "请先结束当前操作再导出"));
       return;
     }
-    const snapshot = history.scene;
-    const snapshotAssets = { ...assets.current };
-    const selection = selectedOnly ? [...selections] : undefined;
     documentIO.current = true;
     setProjectBusy(true);
     try {
@@ -1753,15 +1762,7 @@ function App() {
         if (!(error instanceof DOMException && ["SecurityError", "NotAllowedError"].includes(error.name)))
           throw error;
       }
-      const bytes = exportGLB(
-        snapshot,
-        (path) => {
-          const data = snapshotAssets[path];
-          if (!data) throw Error(tr("Missing resource:", "缺少资源：") + path);
-          return data;
-        },
-        selection,
-      );
+      const bytes = format === "glb" && prepared ? prepared : modelExport.build(selectedOnly);
       let data = bytes;
       if (format === "fbx") {
         const { convertFBX } = await import("./fbx");
@@ -2360,11 +2361,8 @@ function App() {
               },
               {
                 label: tr("Export…", "导出…"),
-                action: () => {
-                  setExportSelected(selections.length > 0);
-                  modelExportDialog.current?.showModal();
-                },
-                disabled: busy,
+                action: openModelExport,
+                disabled: busy || history.isPreviewing,
               },
               {
                 label: tr("Examples", "示例"),
@@ -3566,32 +3564,8 @@ function App() {
         }}>{tr("Choose OBJ folder…", "选择 OBJ 文件夹…")}</button>
         <form method="dialog"><button>{tr("Cancel", "取消")}</button></form>
       </dialog>
-      <dialog ref={modelExportDialog} className="file-dialog" aria-label={tr("Export model", "导出模型")}>
-        <h2>{tr("Export model", "导出模型")}</h2>
-        <label>{tr("Scope", "范围")}
-          <select value={exportSelected ? "selection" : "scene"}
-            onChange={event => setExportSelected(event.target.value === "selection")}>
-            <option value="scene">{tr("Entire scene", "完整场景")}</option>
-            <option value="selection" disabled={!selections.length}>{tr("Selected objects", "选中对象")}</option>
-          </select>
-        </label>
-        <label>{tr("Format", "格式")}
-          <select value={exportFormat} onChange={event => setExportFormat(event.target.value as typeof exportFormat)}>
-            <option value="glb">GLB (.glb)</option>
-            <option value="gltf">glTF (.zip)</option>
-            <option value="fbx">FBX (.fbx)</option>
-            <option value="obj">OBJ (.zip)</option>
-            <option value="stl">STL (.stl)</option>
-          </select>
-        </label>
-        <form method="dialog">
-          <button>{tr("Cancel", "取消")}</button>
-          <button type="button" onClick={() => {
-            modelExportDialog.current?.close();
-            void downloadGLB(exportSelected, exportFormat);
-          }}>{tr("Export…", "导出…")}</button>
-        </form>
-      </dialog>
+      {modelExport && <ModelExportDialog source={modelExport} onClose={() => setModelExport(null)}
+        onExport={downloadGLB} />}
       <input
         hidden
         type="file"

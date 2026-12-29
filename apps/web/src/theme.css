@@ -2,6 +2,8 @@
 :root {
   color: var(--text);
   background: var(--panel);
+  --select-inset: 8px;
+  --select-arrow-size: 12px;
 }
 :root .app,
 :root header,
@@ -16,10 +18,31 @@
   border-color: var(--line);
 }
 :root button,
-:root input {
+:root input,
+:root select {
   background: var(--field);
   border-color: var(--line);
   color: var(--text);
+}
+select {
+  min-width: 0;
+  min-height: 27px;
+  padding-inline-start: var(--select-inset);
+  font: inherit;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+/* Reserve space on both sides of the chevron. Keep system arrows in high contrast. */
+@media not (forced-colors: active) {
+  :root select:not([multiple]):is(:not([size]), [size="0"], [size="1"]) {
+    appearance: none;
+    padding-inline: var(--select-inset) calc(2 * var(--select-inset) + var(--select-arrow-size));
+    text-overflow: ellipsis;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M1.5 4 6 8.5 10.5 4' fill='none' stroke='%23c5cbd3' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-size: var(--select-arrow-size) var(--select-arrow-size);
+    background-position: right var(--select-inset) center;
+  }
 }
 :root button.primary {
   background: var(--accent);
@@ -324,6 +347,17 @@
 }
 .object-fields:disabled {
   opacity: 0.6;
+}
+.object-fields > fieldset {
+  min-width: 0;
+}
+.inspector :where(label:has(> select)) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.inspector section > .field:has(> select) {
+  margin-bottom: 8px;
 }
 .recovery-banner {
   position: absolute;
@@ -829,7 +863,7 @@ header.menubar {
 }
 .world-properties select {
   max-width: 150px;
-  padding: 5px;
+  padding-block: 5px;
 }
 .world-properties .field {
   display: block;
@@ -931,14 +965,6 @@ header.menubar {
 }
 .viewport-actions[hidden] {
   display: none;
-}
-.viewport-actions select.projection-switch {
-  min-height: 27px;
-  font: inherit;
-  background: var(--field);
-  color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: 4px;
 }
 .viewport-actions label {
   display: flex;
@@ -1268,6 +1294,14 @@ header.menubar {
 .file-dialog label { display: grid; gap: 4px; margin: 0 0 12px; }
 .file-dialog select { min-height: 32px; }
 .file-dialog form { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.export-dialog { width: min(396px, calc(100vw - 32px)); }
+.export-dialog table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.export-dialog :is(th, td) { padding: 6px 4px; text-align: right; font-weight: 400; }
+.export-dialog th:first-child { text-align: left; }
+.export-dialog tbody tr:last-child { background: var(--field); }
+.export-dialog p, .export-dialog thead { color: var(--muted); line-height: 1.5; }
+.export-dialog p { overflow-wrap: anywhere; margin: 10px 0; }
+:root .export-dialog button.primary { color: var(--panel); }
 
 .menu-children { padding-left: 12px; }
 

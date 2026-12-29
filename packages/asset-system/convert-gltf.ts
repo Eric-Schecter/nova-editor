@@ -112,10 +112,10 @@ export function packGLTF(
 }
 
 // Keep ranges needed by retained views, including compressed meshopt payloads.
-function compactSplitBuffer(
+export function compactBufferViews(
   json: any,
   bin: Uint8Array,
-  imageViews: Set<number>,
+  candidates: Set<number>,
 ) {
   const views: any[] = json.bufferViews ?? [];
   const references: { owner: any; key: string }[] = [];
@@ -136,14 +136,14 @@ function compactSplitBuffer(
         )
           throw Error("无效缓冲视图引用");
         references.push({ owner: value, key });
-        imageViews.delete(Number(child));
+        candidates.delete(Number(child));
       } else collect(child, metadata || key === "EXT_structural_metadata");
     }
   }
   collect(json);
   const indices = new Map<number, number>();
   const retained = views.filter((_, index) => {
-    if (imageViews.has(index)) return false;
+    if (candidates.has(index)) return false;
     indices.set(index, indices.size);
     return true;
   });
@@ -241,7 +241,7 @@ export function splitGLB(source: Uint8Array) {
     delete image.bufferView;
   }
   if (imageViews.size) {
-    const packed = compactSplitBuffer(json, files["model.bin"], imageViews);
+    const packed = compactBufferViews(json, files["model.bin"], imageViews);
     if (packed.length) {
       json.buffers[0].byteLength = packed.length;
       files["model.bin"] = packed;

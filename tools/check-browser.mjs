@@ -117,6 +117,17 @@ try {
   const settings = page.getByRole("button", { name: "视口设置" });
   await settings.click();
   const quality = page.getByLabel("光栅画质", { exact: true });
+  // Check the painted chevron: padding alone need not move a browser's native arrow.
+  const dropdown = decode(await quality.screenshot());
+  const { width, height, pixels, channels } = dropdown;
+  let arrowInset = Infinity;
+  for (let x = width - 2; x >= width - 21; --x) {
+    for (let y = 5; y < height - 5; ++y) {
+      if (pixels[(y * width + x) * channels] > 120)
+        arrowInset = Math.min(arrowInset, width - 2 - x);
+    }
+  }
+  assert.ok(arrowInset >= 8 && arrowInset < 16, `Dropdown arrow inset: ${arrowInset}px`);
   assert.equal(await quality.inputValue(), "editing");
   await quality.selectOption("presentation");
   assert.equal(await quality.inputValue(), "presentation");

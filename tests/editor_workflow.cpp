@@ -378,6 +378,50 @@ int main(int argc, char** argv)
           editor::nodeById(assetEditor.history.scene, duplicate)["assetId"] == originalAsset,
           "duplicate did not share asset");
         auto beforeAssetEdit = assetEditor.history.scene;
+        const auto originalPath = assetEditor.assetRoot / beforeAssetEdit["assets"][originalAsset]["path"].get<std::string>();
+        const auto originalBytes = editor::assets::readBytes(originalPath);
+        const auto previewExport = [](Editor& app, int percent, const Editor::ExportSelection& scope) {
+            auto& preview = app.exportPreview;
+            app.updateExportPreview(percent, scope);
+            // At most one superseded preview can still be finishing.
+            for (int i = 0; i < 2 && preview.job.valid(); ++i)
+            {
+                preview.job.wait();
+                app.updateExportPreview(percent, scope);
+            }
+            require(preview.model && preview.error.empty(), "GLB preview failed");
+            return *preview.model;
+        };
+        const Editor::ExportSelection selectedOnly = assetEditor.selections;
+        const auto uncompressed = root / "selected.glb";
+        require(assetEditor.exportPreset == 0, "Export optimization must default to off");
+        assetEditor.exportModel(uncompressed, 0, selectedOnly);
+        const auto plain = editor::assets::readBytes(uncompressed);
+        assetEditor.updateExportPreview(75, std::nullopt);
+        const auto optimized = previewExport(assetEditor, 50, selectedOnly);
+        require(optimized.originalBytes == plain.size() &&
+                  optimized.result.bytes == editor::assets::simplifyGLB(plain, 50).bytes,
+                "Changing scope must optimize only the selected export");
+        const auto copy = root / "optimized.glb";
+        assetEditor.exportModel(copy, 0, selectedOnly, optimized.result.bytes);
+        bool blocked = false;
+        try { assetEditor.exportModel(originalPath, 0, selectedOnly, optimized.result.bytes); }
+        catch (const std::exception&) { blocked = true; }
+        require(blocked && editor::assets::readBytes(originalPath) == originalBytes &&
+                  editor::assets::readBytes(copy) == optimized.result.bytes &&
+                  assetEditor.history.scene == beforeAssetEdit,
+                "Optimized export must save preview bytes and leave source assets untouched");
+        const auto whole = previewExport(assetEditor, 100, std::nullopt);
+        require(whole.result.afterTriangles == whole.result.beforeTriangles &&
+                  editor::assets::readGLB(whole.result.bytes).json.at("nodes").size() >
+                    editor::assets::readGLB(optimized.result.bytes).json.at("nodes").size(),
+                "Lossless scene export must include both instances");
+        assetEditor.updateExportPreview(25, selectedOnly);
+        assetEditor.updateExportPreview(0, std::nullopt);
+        if (assetEditor.exportPreview.job.valid()) assetEditor.exportPreview.job.wait();
+        assetEditor.updateExportPreview(0, std::nullopt);
+        require(!assetEditor.exportPreview.model && !assetEditor.exportPreview.job.valid(),
+                "Cancelled preview leaked into the next export");
         auto edited          = assetEditor.selectedAsset(duplicate);
         auto factors         = editor::assets::materialData(edited);
         factors["color"]     = {.9, .1, .2};
@@ -433,6 +477,9 @@ int main(int argc, char** argv)
         require(
           modelScene["nodes"].size() == 9 && modelScene["assets"].size() == 3,
           "Real import did not expand nodes/slots");
+        const auto assembled = previewExport(modelEditor, 50, modelEditor.selections);
+        require(editor::assets::readGLB(assembled.result.bytes).json.at("meshes").size() == 3,
+                "Optimizing an expanded parent must include all of its parts");
         modelEditor.history.undo();
         require(modelEditor.history.scene["nodes"].empty(), "Model import was not one undo");
         modelEditor.history.redo();
@@ -537,8 +584,9 @@ int main(int argc, char** argv)
                     n["light"]["softness"]  = 3;
                 }
         });
+        const auto versionWithLights = modelEditor.history.scene["schemaVersion"];
         modelEditor.createPrimitive("box");
-        require(modelEditor.history.scene["schemaVersion"] == 6, "Geometry creation downgraded scene v6");
+        require(modelEditor.history.scene["schemaVersion"] == versionWithLights, "Geometry creation changed scene version");
         auto objects = modelEditor.history.scene;
         modelEditor.autosave(true);
         auto   objectRecovery = modelEditor.recoveryFolder;

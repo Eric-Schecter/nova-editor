@@ -1,5 +1,5 @@
 #pragma once
-#include "Language.hpp"
+#include "Theme.hpp"
 #include "WorldAssets.hpp"
 #include <imgui.h>
 namespace editor
@@ -58,13 +58,13 @@ namespace editor
             ImGui::SeparatorText("Background");
             int         mode = draft["background"]["mode"] == "environment" ? 1 : 0;
             const char* bg[]{"Color", "Environment"};
-            if (ImGui::Combo("Background type", &mode, bg, 2))
+            if (editor::theme::combo("Background type", &mode, bg, 2))
                 draft["background"]["mode"] = mode ? "environment" : "color";
             ImGui::InputText("Color ##Background", background, 8);
             ImGui::SeparatorText(editor::language::text("Fog", "雾效"));
             int         type = draft["fog"]["mode"] == "none" ? 0 : draft["fog"]["mode"] == "linear" ? 1 : 2;
             const char* modes[]{"Off", "Linear", "Exponential squared"};
-            if (ImGui::Combo("Fog type", &type, modes, 3))
+            if (editor::theme::combo("Fog type", &type, modes, 3))
                 draft["fog"]["mode"] = type == 0 ? "none" : type == 1 ? "linear" : "exp2";
             ImGui::InputText("Color ##Fog", fog, 8);
             if (type == 1)

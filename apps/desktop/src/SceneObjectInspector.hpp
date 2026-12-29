@@ -1,5 +1,5 @@
 #pragma once
-#include "Language.hpp"
+#include "Theme.hpp"
 #include "Assets.hpp"
 #include "SceneObjects.hpp"
 #include <imgui.h>
@@ -57,7 +57,7 @@ namespace editor
                 int         projection = draft["projection"] == "orthographic" ? 1 : 0;
                 const char* choices[]{"Perspective", "Orthographic"};
                 ImGui::SetNextItemWidth(-1);
-                if (ImGui::Combo("##CameraProjection", &projection, choices, 2))
+                if (editor::theme::combo("##CameraProjection", &projection, choices, 2))
                     draft["projection"] = projection ? "orthographic" : "perspective";
                 if (projection)
                     number("Orthographic height", "orthographicSize");
@@ -75,7 +75,7 @@ namespace editor
             {
                 int         type = draft["type"] == "point" ? 1 : draft["type"] == "spot" ? 2 : draft["type"] == "rectangle" ? 3 : 0;
                 const char* types[]{"Directional", "Point", "Spot", "Rectangle"};
-                if (ImGui::Combo(editor::language::text("Light type", "灯光类型"), &type, types, 4))
+                if (editor::theme::combo(editor::language::text("Light type", "灯光类型"), &type, types, 4))
                 {
                     draft["type"] = type == 1 ? "point" : type == 2 ? "spot" : type == 3 ? "rectangle" : "directional";
                 }

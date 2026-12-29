@@ -1,5 +1,5 @@
 #pragma once
-#include "Language.hpp"
+#include "Theme.hpp"
 #include "Assets.hpp"
 #include <imgui.h>
 namespace editor
@@ -93,7 +93,7 @@ namespace editor
             {
                 ImGui::TextDisabled("%s", editor::language::text("Material", "材质"));
                 ImGui::SetNextItemWidth(-1);
-                if (ImGui::BeginCombo("##MaterialPreset", editor::language::text("Replace with preset", "替换为预设")))
+                if (editor::theme::beginCombo("##MaterialPreset", editor::language::text("Replace with preset", "替换为预设")))
                 {
                     struct Preset
                     {
@@ -139,7 +139,7 @@ namespace editor
                 const char* alphaModes[] = {"OPAQUE", "MASK", "BLEND"};
                 auto        alpha        = material["alphaMode"].get<std::string>();
                 int         alphaIndex   = alpha == "MASK" ? 1 : alpha == "BLEND" ? 2 : 0;
-                if (ImGui::Combo(editor::language::text("Alpha mode", "Alpha 模式"), &alphaIndex, alphaModes, 3))
+                if (editor::theme::combo(editor::language::text("Alpha mode", "Alpha 模式"), &alphaIndex, alphaModes, 3))
                     material["alphaMode"] = alphaModes[alphaIndex];
                 for (const char* field : {"opacity", "alphaCutoff"})
                 {

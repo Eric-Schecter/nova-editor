@@ -11,6 +11,7 @@ Nova Editor is a 3D scene editor for desktop and web, powered by Nova Render. Im
 - Scene hierarchy, viewport picking, multi-object transforms, grid snapping, and surface placement.
 - Editable materials, lights, and cameras. Aim lights in the viewport, preview animations, and switch between perspective and orthographic views.
 - Import and export glTF, GLB, OBJ, and STL. Convert between FBX and GLB, and import STEP models.
+- **File → Export… → GLB** offers optional geometry optimization for the selection or entire scene. Choose lossless cleanup or a 75%, 50%, or 25% triangle target. Skinned meshes, morph targets, and textures stay intact.
 - Shared project format and local recovery on desktop and web.
 
 The interface defaults to English. To switch to Simplified Chinese, open **Settings → Language**.

@@ -5,6 +5,7 @@
 #include "MeshFormats.hpp"
 #include "ConvertGLTF.hpp"
 #include "ExportGLB.hpp"
+#include "SimplifyGLB.hpp"
 #include "PrepareGLTFImport.hpp"
 #include "AssetInspector.hpp"
 #include "AssetPreview.hpp"
@@ -29,6 +30,7 @@
 #endif
 #include <chrono>
 #include <functional>
+#include <future>
 #include <imgui.h>
 #include <iomanip>
 #include <iostream>
@@ -203,6 +205,22 @@ struct Editor
 
     char                   glbExportPath[1024] = "output/scene.glb";
     bool                   exportSelectionOnly = false, showGLBExport = false;
+    using ExportSelection = std::optional<std::vector<std::string>>;
+    struct OptimizedModel
+    {
+        size_t originalBytes;
+        editor::assets::SimplifyResult result;
+    };
+    struct ExportPreview
+    {
+        int percent = 0;
+        ExportSelection selection;
+        bool obsolete = false;
+        std::future<OptimizedModel> job;
+        std::optional<OptimizedModel> model;
+        std::string error;
+    } exportPreview;
+    int exportPreset = 0;
     char                   projectPath[1024] = "output/workspace/project.json", modelPath[1024] = "", name[256] = "";
     std::vector<std::function<void()>>    pending;
     editor::RenderWindow*                 window = nullptr;
@@ -276,7 +294,7 @@ struct Editor
         const auto kind = behavior.value("kind", "");
         int type = kind == "spin" ? 1 : kind == "bob" ? 2 : 0;
         float amount = behavior.value("amount", 0.f);
-        bool changed = ImGui::Combo(editor::language::text("Preview behavior", "预览行为"), &type, "None\0Spin\0Bob\0");
+        bool changed = editor::theme::combo(editor::language::text("Preview behavior", "预览行为"), &type, "None\0Spin\0Bob\0");
         if (changed) amount = type == 1 ? 60.f : .5f;
         if (type)
             changed |= ImGui::SliderFloat(type == 1 ? "Degrees / second" : "Amplitude",
@@ -706,7 +724,7 @@ struct Editor
         const auto clipLabel = [&](size_t index) {
             return clips[index].name.empty() ? "Clip " + std::to_string(index + 1) : clips[index].name;
         };
-        if (ImGui::BeginCombo(editor::language::text("Clip", "片段"), clipLabel(state.clip).c_str()))
+        if (editor::theme::beginCombo(editor::language::text("Clip", "片段"), clipLabel(state.clip).c_str()))
         {
             for (size_t i = 0; i < clips.size(); ++i)
             {
@@ -783,7 +801,7 @@ struct Editor
         ImGui::TextDisabled("%s", editor::language::text("Coordinates", "坐标系"));
         ImGui::SetNextItemWidth(-1);
         const char* options[]{"Local", "World"};
-        if (ImGui::Combo("##TransformCoordinates", &value, options, 2))
+        if (editor::theme::combo("##TransformCoordinates", &value, options, 2))
         {
             tools.cancel(history);
             tools.space = value ? editor::TransformSpace::World : editor::TransformSpace::Local;
@@ -1195,8 +1213,16 @@ struct Editor
         assetInspector.key.clear();
         status = "Model expanded; undo available";
     }
-    void exportModel(const std::filesystem::path& path, int format,
-                     const std::optional<std::vector<std::string>>& selection)
+    static editor::assets::Bytes buildGLB(const editor::Json& scene, const std::filesystem::path& root,
+                                          const ExportSelection& selection)
+    {
+        return editor::assets::exportGLB(scene, [&](const std::string& path) {
+            return editor::assets::readBytes(editor::safeAssetPath(root, path));
+        }, selection);
+    }
+
+    void exportModel(const std::filesystem::path& path, int format, const ExportSelection& selection,
+                     editor::assets::Bytes preparedGLB = {})
     {
         if (history.previewBase.has_value()) throw std::runtime_error("Finish transform before export");
         auto target = std::filesystem::absolute(path);
@@ -1207,10 +1233,9 @@ struct Editor
             throw std::runtime_error(std::string("Output must use ") + extension);
         if (format == 1 || format == 3) target.replace_extension();
         if (std::filesystem::exists(target)) throw std::runtime_error("File exists; choose a new output path");
-        auto root = assetRoot.empty() ? projectRoot() : assetRoot;
-        auto data = editor::assets::exportGLB(history.scene, [&](const std::string& path) {
-            return editor::assets::readBytes(editor::safeAssetPath(root, path));
-        }, selection);
+        auto data = format == 0 && !preparedGLB.empty()
+            ? std::move(preparedGLB)
+            : buildGLB(history.scene, assetRoot.empty() ? projectRoot() : assetRoot, selection);
         if (format == 1 || format == 3)
         {
             const auto files = format == 1 ? editor::assets::glbToOBJ(data) : editor::assets::splitGLB(data);
@@ -1317,6 +1342,133 @@ struct Editor
         sidebarTab = 1;
         focusModelPath = true;
 #endif
+    }
+
+    void updateExportPreview(int percent, const ExportSelection& selection)
+    {
+        auto& opt = exportPreview;
+        if (percent != opt.percent || selection != opt.selection)
+        {
+            opt.percent = percent;
+            opt.selection = selection;
+            opt.model.reset();
+            opt.error.clear();
+            opt.obsolete = opt.job.valid();
+        }
+        try
+        {
+            // A live async future can block on destruction. Let it finish, then
+            // run only the most recent request, even if the user switched twice.
+            if (opt.job.valid())
+            {
+                if (opt.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+                if (opt.obsolete) opt.job = {};
+                else opt.model = opt.job.get();
+            }
+            if (!percent || opt.model || !opt.error.empty()) return;
+            if (history.previewBase) throw std::runtime_error("Finish transform before export");
+            opt.obsolete = false;
+            opt.job = std::async(std::launch::async,
+              [scene = history.scene, root = assetRoot.empty() ? projectRoot() : assetRoot, selection, percent] {
+                  const auto data = buildGLB(scene, root, selection);
+                  return OptimizedModel{data.size(), editor::assets::simplifyGLB(data, percent)};
+              });
+        }
+        catch (const std::exception& e) { opt.error = e.what(); }
+    }
+
+    void drawExportDialog()
+    {
+        using editor::language::text;
+        const auto title = text("Export model###ExportModel", "导出模型###ExportModel");
+        if (showGLBExport)
+        {
+            meshExportFormat = exportPreset = 0;
+            ImGui::OpenPopup(title);
+            showGLBExport = false;
+        }
+        ImGui::SetNextWindowSize({414, 0});
+        if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            updateExportPreview(0, std::nullopt);
+            return;
+        }
+        int scope = exportSelectionOnly && !selections.empty() ? 1 : 0;
+        const char* scopes[]{text("Entire scene", "完整场景"), text("Selected objects", "选中对象")};
+        ImGui::PushItemWidth(210);
+        ImGui::BeginDisabled(selections.empty());
+        editor::theme::combo(text("Scope", "范围"), &scope, scopes, IM_ARRAYSIZE(scopes));
+        ImGui::EndDisabled();
+        exportSelectionOnly = scope == 1 && !selections.empty();
+        const auto selection = exportSelectionOnly ? std::optional(selections) : std::nullopt;
+        editor::theme::combo(text("Format", "格式"), &meshExportFormat, "GLB\0OBJ\0STL\0glTF\0FBX\0");
+        if (meshExportFormat == 0)
+        {
+            const char* presets[]{text("Off", "关闭"), text("Lossless", "无损"),
+              text("Light · Keep 75%", "轻度 · 保留 75%"), text("Standard · Keep 50%", "标准 · 保留 50%"),
+              text("Strong · Keep 25%", "强力 · 保留 25%")};
+            editor::theme::combo(text("Geometry optimization", "几何优化"), &exportPreset, presets, IM_ARRAYSIZE(presets));
+        }
+        else exportPreset = 0;
+        ImGui::PopItemWidth();
+        static constexpr int targets[] = {0, 100, 75, 50, 25};
+        updateExportPreview(targets[exportPreset], selection);
+        auto& opt = exportPreview;
+        if (opt.percent && opt.job.valid()) ImGui::TextDisabled("%s", text("Optimizing…", "正在优化…"));
+        if (!opt.error.empty())
+            ImGui::TextWrapped("%s %s", text("Optimization failed.", "优化失败。"), opt.error.c_str());
+        if (opt.model && ImGui::BeginTable("##Stats", 3, ImGuiTableFlags_RowBg, {384, 0}))
+        {
+            ImGui::TableSetupColumn(" ");
+            ImGui::TableSetupColumn(text("Triangles", "三角面"));
+            ImGui::TableSetupColumn(text("File size", "文件大小"));
+            ImGui::TableHeadersRow();
+            const auto row = [](const char* label, size_t triangles, size_t bytes) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); ImGui::TextUnformatted(label);
+                ImGui::TableNextColumn(); ImGui::Text("%zu", triangles);
+                ImGui::TableNextColumn();
+                if (bytes >= 1024 * 1024) ImGui::Text("%.2f MiB", bytes / 1048576.);
+                else ImGui::Text("%.1f KiB", bytes / 1024.);
+            };
+            const auto& result = opt.model->result;
+            row(text("Original", "原始"), result.beforeTriangles, opt.model->originalBytes);
+            row(text("Optimized", "优化后"), result.afterTriangles, result.bytes.size());
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(text("Reduction", "减少"));
+            ImGui::TableNextColumn(); ImGui::Text("%.1f%%", 100. * (1. - double(result.afterTriangles) / result.beforeTriangles));
+            ImGui::TableNextColumn(); ImGui::Text("%.1f%%", 100. * (1. - double(result.bytes.size()) / opt.model->originalBytes));
+            ImGui::EndTable();
+            ImGui::TextWrapped("%s", result.bytes.size() == opt.model->originalBytes
+              ? text("No size reduction. The original geometry will be exported.", "体积未减小，将导出原始几何。")
+              : text("Skinned and morph meshes are preserved.", "保留蒙皮和变形网格。"));
+        }
+#ifndef NOVA_EDITOR_WINDOW_HOST_CONTROLS
+        ImGui::InputText(text("Output path", "输出路径"), glbExportPath, sizeof(glbExportPath));
+#endif
+        if (meshExportFormat == 1 || meshExportFormat == 3)
+            ImGui::TextDisabled("%s", text("The model and its resources are saved in a folder.", "模型及资源将保存到一个文件夹。"));
+        ImGui::BeginDisabled(opt.percent && !opt.model);
+        if (ImGui::Button(text("Export…", "导出…")))
+        {
+            auto save = [this, format = meshExportFormat, selection,
+                         data = opt.model ? std::move(opt.model->result.bytes) : editor::assets::Bytes{}]
+                        (const std::string& path) mutable {
+                exportModel(path, format, selection, std::move(data));
+            };
+#ifdef NOVA_EDITOR_WINDOW_HOST_CONTROLS
+            static const SDL_DialogFileFilter formats[]{{"GLB model", "glb"}, {"OBJ bundle", "obj"}, {"STL model", "stl"},
+              {"glTF resources", "gltf"}, {"FBX model", "fbx"}};
+            chooseFile(formats[meshExportFormat], true, std::move(save));
+#else
+            action([save = std::move(save), path = std::string(glbExportPath)]() mutable { save(path); });
+#endif
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button(text("Cancel", "取消"))) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
     }
 
     void importModel(const std::filesystem::path& source = {})
@@ -1789,7 +1941,7 @@ struct Editor
         else
         {
             int languageIndex = editor::language::chinese ? 1 : 0;
-            if (ImGui::Combo(editor::language::text("Language###Language", "语言###Language"),
+            if (editor::theme::combo(editor::language::text("Language###Language", "语言###Language"),
                              &languageIndex, "English\0简体中文\0"))
                 editor::language::set(languageIndex == 1);
             editor::theme::heading(editor::language::text("View", "视图"));
@@ -1827,42 +1979,7 @@ struct Editor
         const float center = std::max(1.f, d.x - right), bottom = (assetsOpen ? 145.f : 30.f) + 25.f;
         const float sideTop = top + 35, sideHeight = std::max(1.f, d.y - sideTop - 25);
         scenePanelHeight = std::clamp(scenePanelHeight, 140.f, std::max(140.f, sideHeight * .55f));
-        if (showGLBExport)
-        {
-            meshExportFormat = 0;
-            ImGui::OpenPopup("Export model");
-            showGLBExport = false;
-        }
-        if (ImGui::BeginPopupModal("Export model", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-        {
-            int scope = exportSelectionOnly && !selections.empty() ? 1 : 0;
-            ImGui::Combo("Scope", &scope, "Entire scene\0Selected objects\0");
-            exportSelectionOnly = scope == 1 && !selections.empty();
-            ImGui::Combo("Format", &meshExportFormat, "GLB\0OBJ\0STL\0glTF\0FBX\0");
-#ifndef NOVA_EDITOR_WINDOW_HOST_CONTROLS
-            ImGui::InputText("Output path", glbExportPath, sizeof(glbExportPath));
-#endif
-            if (meshExportFormat == 1 || meshExportFormat == 3)
-                ImGui::TextDisabled("%s", editor::language::text("The model and its resources are saved in a folder.", "模型及资源将保存到一个文件夹。"));
-            if (ImGui::Button(editor::language::text("Export…", "导出…")))
-            {
-                const auto format = meshExportFormat;
-                auto selection = exportSelectionOnly ? std::optional(selections) : std::nullopt;
-#ifdef NOVA_EDITOR_WINDOW_HOST_CONTROLS
-                static const SDL_DialogFileFilter formats[]{{"GLB model", "glb"}, {"OBJ bundle", "obj"}, {"STL model", "stl"},
-                  {"glTF resources", "gltf"}, {"FBX model", "fbx"}};
-                chooseFile(formats[format], true, [this, format, selection](const std::string& path) {
-                    exportModel(path, format, selection);
-                });
-#else
-                action([this, format, selection, path = std::string(glbExportPath)] { exportModel(path, format, selection); });
-#endif
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(editor::language::text("Cancel", "取消"))) ImGui::CloseCurrentPopup();
-            ImGui::EndPopup();
-        }
+        drawExportDialog();
         if (ImGui::BeginMainMenuBar())
         {
             ImGui::TextDisabled("NOVA");
@@ -2243,7 +2360,7 @@ struct Editor
                             const auto current = asset.value("materialVariant", int64_t(-1));
                             const char* label = current >= 0 && size_t(current) < variantNames.size()
                               ? variantNames[size_t(current)].c_str() : "Default material";
-                            if (ImGui::BeginCombo("Material variant", label))
+                            if (editor::theme::beginCombo("Material variant", label))
                             {
                                 auto pick = [&](int index) {
                                     action([this, id, nodeId = selected, index] {
@@ -2540,16 +2657,15 @@ struct Editor
                     window->SetCamera(c);
                 });
             int modeIndex = static_cast<int>(renderMode);
-            ImGui::SetNextItemWidth(128);
-            if (ImGui::Combo("##RenderMode", &modeIndex, "Raster\0Ray tracing\0Hybrid\0"))
+            ImGui::PushItemWidth(144);
+            if (editor::theme::combo("##RenderMode", &modeIndex, "Raster\0Ray tracing\0Hybrid\0"))
                 action([this, modeIndex] { setRenderMode(static_cast<render::RenderMode>(modeIndex)); });
             if (renderMode == render::RenderMode::RayTracing)
             {
                 int integrator = int(window->GetRayTracing().integrator);
-                ImGui::SetNextItemWidth(120);
-                if (ImGui::Combo("##RayIntegrator", &integrator, "PT\0BDPT\0Photon mapping\0"))
+                if (editor::theme::combo("##RayIntegrator", &integrator, "PT\0BDPT\0Photon mapping\0"))
                     action([this, integrator] { setIntegrator(render::PathIntegrator(integrator)); });
-                }
+            }
             ImGui::BeginDisabled(renderMode == render::RenderMode::RayTracing);
             if (ImGui::Button(renderMode == render::RenderMode::RayTracing ? "PBR" : lit ? "Lit" : "Unlit"))
             {
@@ -2567,8 +2683,8 @@ struct Editor
             ImGui::Checkbox(editor::language::text("Auto Ground", "自动落地"), &autoGround);
             ImGui::Checkbox(editor::language::text("Grid snap", "网格吸附"), &tools.gridSnap);
             ImGui::Checkbox(editor::language::text("Move snap (Shift to toggle)", "移动吸附（Shift 临时切换）"), &tools.moveSnap);
-            ImGui::SetNextItemWidth(128);
-            ImGui::Combo("##PlacementStep", &tools.gridIndex, "0.1 m\0" "0.25 m\0" "0.5 m\0" "1 m\0" "2 m\0" "5 m\0");
+            editor::theme::combo("##PlacementStep", &tools.gridIndex, "0.1 m\0" "0.25 m\0" "0.5 m\0" "1 m\0" "2 m\0" "5 m\0");
+            ImGui::PopItemWidth();
             ImGui::EndPopup();
         }
         ImGui::EndDisabled();
